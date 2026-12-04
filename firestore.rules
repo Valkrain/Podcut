@@ -1,0 +1,639 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Reusable hardened global helpers
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Validation Blueprint for PodcastJob (synchronized with firebase-blueprint.json)
+    function isValidPodcastJob(data) {
+      return data.keys().hasAll([
+        'jobId',
+        'ownerId',
+        'inputType',
+        'sourceUrl',
+        'status',
+        'stage',
+        'episodeTitle',
+        'saveOriginalToDrive',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'jobId',
+        'ownerId',
+        'inputType',
+        'sourceUrl',
+        'driveFileId',
+        'status',
+        'stage',
+        'showName',
+        'episodeTitle',
+        'originalFileName',
+        'saveOriginalToDrive',
+        'cleanDriveFileId',
+        'cleanDriveFileLink',
+        'cleanFileName',
+        'originalDriveFileId',
+        'originalDriveFileLink',
+        'transcriptDriveFileId',
+        'transcriptDriveFileLink',
+        'showDriveFolderLink',
+        'adSignaturesDriveFolderLink',
+        'originalDurationSec',
+        'cleanDurationSec',
+        'strippedSeconds',
+        'protectedSpeechSec',
+        'voiceClustersCount',
+        'voiceReviewPendingCount',
+        'adReviewPendingCount',
+        'removedAdTimestamps',
+        'stage3WindowMappings',
+        'candidateClipsCount',
+        'candidateDurationSec',
+        'stage1MatchedCount',
+        'learnedSignaturesCount',
+        'tokenSavingsPct',
+        'estimatedTokensUsed',
+        'estimatedFullFileTokens',
+        'errorMessage',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.jobId is string && data.jobId.size() >= 1 && data.jobId.size() <= 128 && data.jobId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerId == request.auth.uid &&
+      data.inputType is string && data.inputType.size() >= 3 && data.inputType.size() <= 16 && (data.inputType == 'url' || data.inputType == 'drive') &&
+      data.sourceUrl is string && data.sourceUrl.size() >= 0 && data.sourceUrl.size() <= 2048 &&
+      data.status is string && data.status.size() >= 6 && data.status.size() <= 32 && (
+        data.status == 'queued' ||
+        data.status == 'running' ||
+        data.status == 'awaiting_voice_review' ||
+        data.status == 'awaiting_ad_review' ||
+        data.status == 'completed' ||
+        data.status == 'failed' ||
+        data.status == 'cancelled'
+      ) &&
+      data.stage is string && data.stage.size() >= 1 && data.stage.size() <= 500 &&
+      data.episodeTitle is string && data.episodeTitle.size() >= 1 && data.episodeTitle.size() <= 300 &&
+      data.saveOriginalToDrive is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp &&
+      (!('driveFileId' in data) || (data.driveFileId is string && data.driveFileId.size() <= 256)) &&
+      (!('showName' in data) || (data.showName is string && data.showName.size() <= 300)) &&
+      (!('originalFileName' in data) || (data.originalFileName is string && data.originalFileName.size() <= 300)) &&
+      (!('cleanDriveFileId' in data) || (data.cleanDriveFileId is string && data.cleanDriveFileId.size() <= 256)) &&
+      (!('cleanDriveFileLink' in data) || (data.cleanDriveFileLink is string && data.cleanDriveFileLink.size() <= 1024)) &&
+      (!('cleanFileName' in data) || (data.cleanFileName is string && data.cleanFileName.size() <= 300)) &&
+      (!('originalDriveFileId' in data) || (data.originalDriveFileId is string && data.originalDriveFileId.size() <= 256)) &&
+      (!('originalDriveFileLink' in data) || (data.originalDriveFileLink is string && data.originalDriveFileLink.size() <= 1024)) &&
+      (!('transcriptDriveFileId' in data) || (data.transcriptDriveFileId is string && data.transcriptDriveFileId.size() <= 256)) &&
+      (!('transcriptDriveFileLink' in data) || (data.transcriptDriveFileLink is string && data.transcriptDriveFileLink.size() <= 1024)) &&
+      (!('showDriveFolderLink' in data) || (data.showDriveFolderLink is string && data.showDriveFolderLink.size() <= 1024)) &&
+      (!('adSignaturesDriveFolderLink' in data) || (data.adSignaturesDriveFolderLink is string && data.adSignaturesDriveFolderLink.size() <= 1024)) &&
+      (!('originalDurationSec' in data) || (data.originalDurationSec is number && data.originalDurationSec >= 0)) &&
+      (!('cleanDurationSec' in data) || (data.cleanDurationSec is number && data.cleanDurationSec >= 0)) &&
+      (!('strippedSeconds' in data) || (data.strippedSeconds is number && data.strippedSeconds >= 0)) &&
+      (!('protectedSpeechSec' in data) || (data.protectedSpeechSec is number && data.protectedSpeechSec >= 0)) &&
+      (!('voiceClustersCount' in data) || (data.voiceClustersCount is number && data.voiceClustersCount >= 0)) &&
+      (!('voiceReviewPendingCount' in data) || (data.voiceReviewPendingCount is number && data.voiceReviewPendingCount >= 0)) &&
+      (!('adReviewPendingCount' in data) || (data.adReviewPendingCount is number && data.adReviewPendingCount >= 0)) &&
+      (!('removedAdTimestamps' in data) || (
+        data.removedAdTimestamps is list &&
+        data.removedAdTimestamps.size() >= 1 &&
+        data.removedAdTimestamps.size() <= 50 &&
+        data.removedAdTimestamps[0] is string &&
+        data.removedAdTimestamps[0].size() <= 300
+      )) &&
+      (!('stage3WindowMappings' in data) || (
+        data.stage3WindowMappings is list &&
+        data.stage3WindowMappings.size() <= 50 &&
+        (data.stage3WindowMappings.size() == 0 || (
+          data.stage3WindowMappings[0] is string &&
+          data.stage3WindowMappings[0].size() <= 300
+        ))
+      )) &&
+      (!('candidateClipsCount' in data) || (data.candidateClipsCount is number && data.candidateClipsCount >= 0)) &&
+      (!('candidateDurationSec' in data) || (data.candidateDurationSec is number && data.candidateDurationSec >= 0)) &&
+      (!('stage1MatchedCount' in data) || (data.stage1MatchedCount is number && data.stage1MatchedCount >= 0)) &&
+      (!('learnedSignaturesCount' in data) || (data.learnedSignaturesCount is number && data.learnedSignaturesCount >= 0)) &&
+      (!('tokenSavingsPct' in data) || (data.tokenSavingsPct is number && data.tokenSavingsPct >= 0 && data.tokenSavingsPct <= 100)) &&
+      (!('estimatedTokensUsed' in data) || (data.estimatedTokensUsed is number && data.estimatedTokensUsed >= 0)) &&
+      (!('estimatedFullFileTokens' in data) || (data.estimatedFullFileTokens is number && data.estimatedFullFileTokens >= 0)) &&
+      (!('errorMessage' in data) || (data.errorMessage is string && data.errorMessage.size() <= 1000));
+    }
+
+    // Validation Blueprint for AdSignature (synchronized with firebase-blueprint.json)
+    function isValidAdSignature(data, uid) {
+      return data.keys().hasAll([
+        'signatureId',
+        'ownerId',
+        'showName',
+        'label',
+        'category',
+        'durationSec',
+        'fingerprintHash',
+        'headFingerprint',
+        'tailFingerprint',
+        'fullFingerprint',
+        'hitCount',
+        'sourceType',
+        'lastMatchedAt',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'signatureId',
+        'ownerId',
+        'showName',
+        'label',
+        'category',
+        'durationSec',
+        'fingerprintHash',
+        'headFingerprint',
+        'tailFingerprint',
+        'fullFingerprint',
+        'hitCount',
+        'sourceType',
+        'driveSignatureFileLink',
+        'lastMatchedAt',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.signatureId is string && data.signatureId.size() >= 1 && data.signatureId.size() <= 128 && data.signatureId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerId == uid &&
+      data.ownerId == request.auth.uid &&
+      data.showName is string && data.showName.size() >= 1 && data.showName.size() <= 300 &&
+      data.label is string && data.label.size() >= 1 && data.label.size() <= 300 &&
+      data.category is string && data.category.size() >= 3 && data.category.size() <= 32 && (
+        data.category == 'pre-roll-ad' ||
+        data.category == 'mid-roll-ad' ||
+        data.category == 'post-roll-ad' ||
+        data.category == 'intro-music' ||
+        data.category == 'outro-music'
+      ) &&
+      data.durationSec is number && data.durationSec >= 0.5 && data.durationSec <= 1800 &&
+      data.fingerprintHash is string && data.fingerprintHash.size() >= 6 && data.fingerprintHash.size() <= 128 &&
+      data.headFingerprint is string && data.headFingerprint.size() >= 8 && data.headFingerprint.size() <= 1024 &&
+      data.tailFingerprint is string && data.tailFingerprint.size() >= 8 && data.tailFingerprint.size() <= 1024 &&
+      data.fullFingerprint is string && data.fullFingerprint.size() >= 8 && data.fullFingerprint.size() <= 2048 &&
+      data.hitCount is number && data.hitCount >= 0 && data.hitCount <= 1000000 &&
+      data.sourceType is string && data.sourceType.size() >= 3 && data.sourceType.size() <= 32 && (
+        data.sourceType == 'stage3-auto' ||
+        data.sourceType == 'manual-ui'
+      ) &&
+      (!('driveSignatureFileLink' in data) || (data.driveSignatureFileLink is string && data.driveSignatureFileLink.size() <= 1024)) &&
+      data.lastMatchedAt is timestamp &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint for CustomRssFeed (synchronized with firebase-blueprint.json)
+    function isValidCustomRssFeed(data, uid) {
+      return data.keys().hasAll([
+        'feedId',
+        'ownerId',
+        'title',
+        'description',
+        'author',
+        'category',
+        'language',
+        'folderId',
+        'folderName',
+        'selectionMode',
+        'episodeCount',
+        'rssFileName',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'feedId',
+        'ownerId',
+        'title',
+        'description',
+        'author',
+        'category',
+        'language',
+        'artworkUrl',
+        'folderId',
+        'folderName',
+        'selectionMode',
+        'fileIds',
+        'episodeCount',
+        'rssFileName',
+        'driveFileId',
+        'driveFileLink',
+        'driveDirectDownloadUrl',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.feedId is string && data.feedId.size() >= 1 && data.feedId.size() <= 128 && data.feedId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerId == uid &&
+      data.ownerId == request.auth.uid &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 200 &&
+      data.description is string && data.description.size() <= 1000 &&
+      data.author is string && data.author.size() <= 200 &&
+      data.category is string && data.category.size() <= 100 &&
+      data.language is string && data.language.size() >= 2 && data.language.size() <= 16 &&
+      data.folderId is string && data.folderId.size() >= 1 && data.folderId.size() <= 256 &&
+      data.folderName is string && data.folderName.size() >= 1 && data.folderName.size() <= 300 &&
+      data.selectionMode is string && data.selectionMode.size() >= 4 && data.selectionMode.size() <= 16 && (
+        data.selectionMode == 'folder' ||
+        data.selectionMode == 'files'
+      ) &&
+      data.episodeCount is number && data.episodeCount >= 0 && data.episodeCount <= 500 &&
+      data.rssFileName is string && data.rssFileName.size() >= 1 && data.rssFileName.size() <= 300 &&
+      (!('artworkUrl' in data) || (data.artworkUrl is string && data.artworkUrl.size() <= 1024)) &&
+      (!('fileIds' in data) || (
+        data.fileIds is list &&
+        data.fileIds.size() <= 200 &&
+        (data.fileIds.size() == 0 || (data.fileIds[0] is string && data.fileIds[0].size() >= 1 && data.fileIds[0].size() <= 256))
+      )) &&
+      (!('driveFileId' in data) || (data.driveFileId is string && data.driveFileId.size() <= 256)) &&
+      (!('driveFileLink' in data) || (data.driveFileLink is string && data.driveFileLink.size() <= 1024)) &&
+      (!('driveDirectDownloadUrl' in data) || (data.driveDirectDownloadUrl is string && data.driveDirectDownloadUrl.size() <= 1024)) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint for ShowProfile (synchronized with firebase-blueprint.json)
+    function isValidShowProfile(data, uid, showSlug) {
+      return data.keys().hasAll([
+        'showSlug',
+        'ownerId',
+        'showName',
+        'castEmbeddings',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'showSlug',
+        'ownerId',
+        'showName',
+        'castEmbeddings',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.showSlug is string && data.showSlug.size() >= 1 && data.showSlug.size() <= 128 && data.showSlug.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.showSlug == showSlug &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerId == uid &&
+      data.ownerId == request.auth.uid &&
+      data.showName is string && data.showName.size() >= 1 && data.showName.size() <= 300 &&
+      data.castEmbeddings is list &&
+      data.castEmbeddings.size() <= 15 &&
+      (data.castEmbeddings.size() == 0 || (
+        data.castEmbeddings[0] is map &&
+        data.castEmbeddings[0].keys().hasAll(['voiceId', 'label', 'vector', 'episodeCount', 'lastSeenAt']) &&
+        data.castEmbeddings[0].keys().hasOnly(['voiceId', 'label', 'vector', 'episodeCount', 'lastSeenAt']) &&
+        data.castEmbeddings[0].voiceId is string && data.castEmbeddings[0].voiceId.size() >= 1 && data.castEmbeddings[0].voiceId.size() <= 128 &&
+        data.castEmbeddings[0].label is string && data.castEmbeddings[0].label.size() >= 1 && data.castEmbeddings[0].label.size() <= 120 &&
+        data.castEmbeddings[0].vector is list && data.castEmbeddings[0].vector.size() == 256 &&
+        data.castEmbeddings[0].vector[0] is number &&
+        data.castEmbeddings[0].episodeCount is number && data.castEmbeddings[0].episodeCount >= 1 && data.castEmbeddings[0].episodeCount <= 100000 &&
+        data.castEmbeddings[0].lastSeenAt is string && data.castEmbeddings[0].lastSeenAt.size() >= 1 && data.castEmbeddings[0].lastSeenAt.size() <= 64
+      )) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint for CandidateVoice (synchronized with firebase-blueprint.json)
+    function isValidCandidateVoice(data, uid, showSlug, candidateVoiceId) {
+      return data.keys().hasAll([
+        'candidateVoiceId',
+        'ownerId',
+        'showSlug',
+        'label',
+        'vector',
+        'episodeCount',
+        'seenEpisodeKeys',
+        'sampleStartSec',
+        'sampleEndSec',
+        'lastSeenAt',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'candidateVoiceId',
+        'ownerId',
+        'showSlug',
+        'label',
+        'vector',
+        'episodeCount',
+        'seenEpisodeKeys',
+        'sampleStartSec',
+        'sampleEndSec',
+        'lastSeenAt',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.candidateVoiceId is string && data.candidateVoiceId.size() >= 1 && data.candidateVoiceId.size() <= 128 && data.candidateVoiceId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.candidateVoiceId == candidateVoiceId &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerId == uid &&
+      data.ownerId == request.auth.uid &&
+      data.showSlug is string && data.showSlug.size() >= 1 && data.showSlug.size() <= 128 && data.showSlug.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.showSlug == showSlug &&
+      data.label is string && data.label.size() >= 1 && data.label.size() <= 120 &&
+      data.vector is list && data.vector.size() == 256 && data.vector[0] is number &&
+      data.episodeCount is number && data.episodeCount >= 1 && data.episodeCount <= 10000 &&
+      data.seenEpisodeKeys is list && data.seenEpisodeKeys.size() >= 1 && data.seenEpisodeKeys.size() <= 20 &&
+      data.seenEpisodeKeys[0] is string && data.seenEpisodeKeys[0].size() >= 1 && data.seenEpisodeKeys[0].size() <= 128 &&
+      data.sampleStartSec is number && data.sampleStartSec >= 0 &&
+      data.sampleEndSec is number && data.sampleEndSec >= 0 &&
+      data.lastSeenAt is timestamp &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    match /jobs/{jobId} {
+      allow get: if isSignedIn() && isValidId(jobId) && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+        isValidId(jobId) &&
+        isValidPodcastJob(incoming()) &&
+        incoming().jobId == jobId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(jobId) &&
+        isValidPodcastJob(incoming()) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().jobId == existing().jobId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().inputType == existing().inputType &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        !(existing().status == 'completed' || existing().status == 'failed' || existing().status == 'cancelled') &&
+        (
+          // Action 1: Pipeline stage progress and pause-state updates
+          (incoming().diff(existing()).affectedKeys().hasOnly([
+            'status',
+            'stage',
+            'showName',
+            'episodeTitle',
+            'originalFileName',
+            'showDriveFolderLink',
+            'adSignaturesDriveFolderLink',
+            'originalDurationSec',
+            'protectedSpeechSec',
+            'voiceClustersCount',
+            'voiceReviewPendingCount',
+            'adReviewPendingCount',
+            'candidateClipsCount',
+            'candidateDurationSec',
+            'stage1MatchedCount',
+            'learnedSignaturesCount',
+            'stage3WindowMappings',
+            'tokenSavingsPct',
+            'estimatedTokensUsed',
+            'estimatedFullFileTokens',
+            'updatedAt'
+          ])) ||
+          // Action 2: Pipeline completion with Drive links, removed ad timestamps, and token savings stats
+          (incoming().diff(existing()).affectedKeys().hasOnly([
+            'status',
+            'stage',
+            'showName',
+            'episodeTitle',
+            'originalFileName',
+            'cleanDriveFileId',
+            'cleanDriveFileLink',
+            'cleanFileName',
+            'originalDriveFileId',
+            'originalDriveFileLink',
+            'transcriptDriveFileId',
+            'transcriptDriveFileLink',
+            'showDriveFolderLink',
+            'adSignaturesDriveFolderLink',
+            'originalDurationSec',
+            'cleanDurationSec',
+            'strippedSeconds',
+            'protectedSpeechSec',
+            'voiceClustersCount',
+            'voiceReviewPendingCount',
+            'adReviewPendingCount',
+            'removedAdTimestamps',
+            'stage3WindowMappings',
+            'candidateClipsCount',
+            'candidateDurationSec',
+            'stage1MatchedCount',
+            'learnedSignaturesCount',
+            'tokenSavingsPct',
+            'estimatedTokensUsed',
+            'estimatedFullFileTokens',
+            'errorMessage',
+            'updatedAt'
+          ]))
+        );
+
+      allow delete: if isSignedIn() && isValidId(jobId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{uid}/ad_signatures/{signatureId} {
+      allow get: if isSignedIn() && isValidId(uid) && isValidId(signatureId) && request.auth.uid == uid && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isSignedIn() && isValidId(uid) && request.auth.uid == uid && existing().ownerId == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidId(signatureId) &&
+        request.auth.uid == uid &&
+        isValidAdSignature(incoming(), uid) &&
+        incoming().signatureId == signatureId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().lastMatchedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidId(signatureId) &&
+        request.auth.uid == uid &&
+        isValidAdSignature(incoming(), uid) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().signatureId == existing().signatureId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().fingerprintHash == existing().fingerprintHash &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'hitCount',
+          'lastMatchedAt',
+          'label',
+          'showName',
+          'driveSignatureFileLink',
+          'updatedAt'
+        ]);
+
+      allow delete: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidId(signatureId) &&
+        request.auth.uid == uid &&
+        existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{uid}/rss_feeds/{feedId} {
+      allow get: if isSignedIn() && isValidId(uid) && isValidId(feedId) && request.auth.uid == uid && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isSignedIn() && isValidId(uid) && request.auth.uid == uid && existing().ownerId == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidId(feedId) &&
+        request.auth.uid == uid &&
+        isValidCustomRssFeed(incoming(), uid) &&
+        incoming().feedId == feedId &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidId(feedId) &&
+        request.auth.uid == uid &&
+        isValidCustomRssFeed(incoming(), uid) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().feedId == existing().feedId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'title',
+          'description',
+          'author',
+          'category',
+          'language',
+          'artworkUrl',
+          'folderId',
+          'folderName',
+          'selectionMode',
+          'fileIds',
+          'episodeCount',
+          'rssFileName',
+          'driveFileId',
+          'driveFileLink',
+          'driveDirectDownloadUrl',
+          'updatedAt'
+        ]);
+
+      allow delete: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidId(feedId) &&
+        request.auth.uid == uid &&
+        existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{uid}/show_profiles/{showSlug} {
+      allow get: if isSignedIn() && isValidId(uid) && isValidId(showSlug) && request.auth.uid == uid && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isSignedIn() && isValidId(uid) && request.auth.uid == uid && existing().ownerId == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidId(showSlug) &&
+        request.auth.uid == uid &&
+        isValidShowProfile(incoming(), uid, showSlug) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidId(showSlug) &&
+        request.auth.uid == uid &&
+        isValidShowProfile(incoming(), uid, showSlug) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().showSlug == existing().showSlug &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'showName',
+          'castEmbeddings',
+          'updatedAt'
+        ]);
+
+      allow delete: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidId(showSlug) &&
+        request.auth.uid == uid &&
+        existing().ownerId == request.auth.uid;
+
+      match /candidate_voices/{candidateVoiceId} {
+        allow get: if isSignedIn() &&
+          isValidId(uid) &&
+          isValidId(showSlug) &&
+          isValidId(candidateVoiceId) &&
+          request.auth.uid == uid &&
+          get(/databases/$(database)/documents/users/$(uid)/show_profiles/$(showSlug)).data.ownerId == request.auth.uid &&
+          (resource == null || existing().ownerId == request.auth.uid);
+        allow list: if isSignedIn() &&
+          isValidId(uid) &&
+          isValidId(showSlug) &&
+          request.auth.uid == uid &&
+          existing().ownerId == request.auth.uid;
+
+        allow create: if isSignedIn() &&
+          isValidId(uid) &&
+          isValidId(showSlug) &&
+          isValidId(candidateVoiceId) &&
+          request.auth.uid == uid &&
+          get(/databases/$(database)/documents/users/$(uid)/show_profiles/$(showSlug)).data.ownerId == request.auth.uid &&
+          isValidCandidateVoice(incoming(), uid, showSlug, candidateVoiceId) &&
+          incoming().lastSeenAt == request.time &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isSignedIn() &&
+          isValidId(uid) &&
+          isValidId(showSlug) &&
+          isValidId(candidateVoiceId) &&
+          request.auth.uid == uid &&
+          get(/databases/$(database)/documents/users/$(uid)/show_profiles/$(showSlug)).data.ownerId == request.auth.uid &&
+          isValidCandidateVoice(incoming(), uid, showSlug, candidateVoiceId) &&
+          existing().ownerId == request.auth.uid &&
+          incoming().candidateVoiceId == existing().candidateVoiceId &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().showSlug == existing().showSlug &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'label',
+            'vector',
+            'episodeCount',
+            'seenEpisodeKeys',
+            'sampleStartSec',
+            'sampleEndSec',
+            'lastSeenAt',
+            'updatedAt'
+          ]);
+
+        allow delete: if isSignedIn() &&
+          isValidId(uid) &&
+          isValidId(showSlug) &&
+          isValidId(candidateVoiceId) &&
+          request.auth.uid == uid &&
+          get(/databases/$(database)/documents/users/$(uid)/show_profiles/$(showSlug)).data.ownerId == request.auth.uid &&
+          existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}

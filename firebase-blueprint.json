@@ -1,0 +1,646 @@
+{
+  "entities": {
+    "PodcastJob": {
+      "title": "PodcastJob",
+      "description": "Represents an asynchronous server-side 4-stage podcast ad-stripping job sourced from a podcast URL or Google Drive file.",
+      "type": "object",
+      "properties": {
+        "jobId": {
+          "type": "string",
+          "description": "Unique job identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who owns this job.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "inputType": {
+          "type": "string",
+          "description": "Whether the job was submitted via a podcast URL or Google Drive file.",
+          "enum": ["url", "drive"],
+          "minLength": 3,
+          "maxLength": 16
+        },
+        "sourceUrl": {
+          "type": "string",
+          "description": "Original submitted podcast URL or Drive URI.",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "driveFileId": {
+          "type": "string",
+          "description": "Source Google Drive file ID when inputType is drive.",
+          "minLength": 0,
+          "maxLength": 256
+        },
+        "status": {
+          "type": "string",
+          "description": "Current execution status of the job.",
+          "enum": ["queued", "running", "awaiting_voice_review", "awaiting_ad_review", "completed", "failed", "cancelled"],
+          "minLength": 6,
+          "maxLength": 32
+        },
+        "stage": {
+          "type": "string",
+          "description": "Human-readable description of the current 5-stage pipeline step.",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "showName": {
+          "type": "string",
+          "description": "Podcast show title discovered by the URL resolver.",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "episodeTitle": {
+          "type": "string",
+          "description": "Episode title discovered by the URL resolver or Drive metadata.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "originalFileName": {
+          "type": "string",
+          "description": "Original downloaded filename.",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "saveOriginalToDrive": {
+          "type": "boolean",
+          "description": "Whether to also upload the unedited original audio file to Google Drive."
+        },
+        "cleanDriveFileId": {
+          "type": "string",
+          "description": "Google Drive file ID of the uploaded cleaned podcast file.",
+          "minLength": 0,
+          "maxLength": 256
+        },
+        "cleanDriveFileLink": {
+          "type": "string",
+          "description": "Web view link to the cleaned podcast file in Google Drive.",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "cleanFileName": {
+          "type": "string",
+          "description": "Cleaned output filename ([Show_Name] - [Episode_Title]_clean.mp3).",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "originalDriveFileId": {
+          "type": "string",
+          "description": "Google Drive file ID of the backed-up original unedited file.",
+          "minLength": 0,
+          "maxLength": 256
+        },
+        "originalDriveFileLink": {
+          "type": "string",
+          "description": "Web view link to the backed-up original unedited file in Google Drive.",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "transcriptDriveFileId": {
+          "type": "string",
+          "description": "Google Drive file ID of the uploaded episode transcript in /Transcripts/[Show_Name].",
+          "minLength": 0,
+          "maxLength": 256
+        },
+        "transcriptDriveFileLink": {
+          "type": "string",
+          "description": "Web view link to the episode transcript in Google Drive.",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "showDriveFolderLink": {
+          "type": "string",
+          "description": "Web view link to the show's folder (/Shows/[Show_Name]) in Google Drive.",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "adSignaturesDriveFolderLink": {
+          "type": "string",
+          "description": "Web view link to the show's Ad Signatures folder (/Ad Signatures/[Show_Name]) in Google Drive.",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "originalDurationSec": {
+          "type": "number",
+          "description": "Original audio duration in seconds."
+        },
+        "cleanDurationSec": {
+          "type": "number",
+          "description": "Cleaned audio duration in seconds after ad removal."
+        },
+        "strippedSeconds": {
+          "type": "number",
+          "description": "Total seconds of ads and bumpers removed."
+        },
+        "protectedSpeechSec": {
+          "type": "number",
+          "description": "Total seconds locked as Protected Cast/Host Voice in Stage 2."
+        },
+        "voiceClustersCount": {
+          "type": "number",
+          "description": "Total unique new speaker clusters discovered in Stage 3."
+        },
+        "voiceReviewPendingCount": {
+          "type": "number",
+          "description": "Number of unique unverified speaker clusters awaiting user decision in Pause State A."
+        },
+        "adReviewPendingCount": {
+          "type": "number",
+          "description": "Number of suspected + signature ad cuts awaiting final confirmation in Pause State B."
+        },
+        "removedAdTimestamps": {
+          "type": "array",
+          "description": "List of formatted removed ad timestamp ranges and reasons."
+        },
+        "stage3WindowMappings": {
+          "type": "array",
+          "description": "Bounded debug mappings linking unprotected search gaps to Stage 4 offset_sec and resulting masterStartSec/masterEndSec cut coordinates (capped at 50 entries)."
+        },
+        "candidateClipsCount": {
+          "type": "number",
+          "description": "Number of unprotected audio clips extracted for Stage 4 AI inspection."
+        },
+        "candidateDurationSec": {
+          "type": "number",
+          "description": "Total seconds of unprotected audio sent to Gemini in Stage 4."
+        },
+        "stage1MatchedCount": {
+          "type": "number",
+          "description": "Number of ad segments matched automatically in Stage 1 using saved Ad Signatures with 0 AI tokens."
+        },
+        "learnedSignaturesCount": {
+          "type": "number",
+          "description": "Number of new acoustic ad signatures learned and saved to Firestore."
+        },
+        "tokenSavingsPct": {
+          "type": "number",
+          "description": "Percentage of AI tokens saved compared to full-episode audio analysis."
+        },
+        "estimatedTokensUsed": {
+          "type": "number",
+          "description": "Estimated AI audio tokens consumed by Stage 4 unprotected clips."
+        },
+        "estimatedFullFileTokens": {
+          "type": "number",
+          "description": "Estimated AI audio tokens that full-episode analysis would have consumed."
+        },
+        "errorMessage": {
+          "type": "string",
+          "description": "Error message if the job failed.",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the job was queued."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the job was last updated."
+        }
+      },
+      "required": [
+        "jobId",
+        "ownerId",
+        "inputType",
+        "sourceUrl",
+        "status",
+        "stage",
+        "episodeTitle",
+        "saveOriginalToDrive",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdSignature": {
+      "title": "AdSignature",
+      "description": "Compact acoustic fingerprint of a confirmed podcast ad or transition jingle for 0-token Stage 1 auto-blocking.",
+      "type": "object",
+      "properties": {
+        "signatureId": {
+          "type": "string",
+          "description": "Unique deterministic or generated signature identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who owns this ad signature.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "showName": {
+          "type": "string",
+          "description": "Podcast show title this ad or jingle came from, or Global Network Ad.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "label": {
+          "type": "string",
+          "description": "Human-readable label or reason for the ad or jingle.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "category": {
+          "type": "string",
+          "description": "Category of the learned signature.",
+          "enum": [
+            "pre-roll-ad",
+            "mid-roll-ad",
+            "post-roll-ad",
+            "intro-music",
+            "outro-music"
+          ],
+          "minLength": 3,
+          "maxLength": 32
+        },
+        "durationSec": {
+          "type": "number",
+          "description": "Duration of the learned ad or jingle in seconds."
+        },
+        "fingerprintHash": {
+          "type": "string",
+          "description": "Compact quantized spectral-energy hash used for deduplication.",
+          "minLength": 6,
+          "maxLength": 128
+        },
+        "headFingerprint": {
+          "type": "string",
+          "description": "Serialized normalized energy-envelope & spectral-centroid vector for the first 3 seconds.",
+          "minLength": 8,
+          "maxLength": 1024
+        },
+        "tailFingerprint": {
+          "type": "string",
+          "description": "Serialized normalized energy-envelope & spectral-centroid vector for the last 3 seconds.",
+          "minLength": 8,
+          "maxLength": 1024
+        },
+        "fullFingerprint": {
+          "type": "string",
+          "description": "Serialized normalized energy-envelope & spectral-centroid vector across the full clip duration.",
+          "minLength": 8,
+          "maxLength": 2048
+        },
+        "hitCount": {
+          "type": "number",
+          "description": "Number of times this signature has automatically matched and blocked an ad."
+        },
+        "sourceType": {
+          "type": "string",
+          "description": "Whether learned automatically after Stage 3 confirmation or manually saved in the UI.",
+          "enum": ["stage3-auto", "manual-ui"],
+          "minLength": 3,
+          "maxLength": 32
+        },
+        "driveSignatureFileLink": {
+          "type": "string",
+          "description": "Web view link to the saved ad signature audio clip or JSON file in Google Drive (/Ad Signatures/[Show_Name]).",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "lastMatchedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this signature last matched an episode."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this signature was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this signature was last updated."
+        }
+      },
+      "required": [
+        "signatureId",
+        "ownerId",
+        "showName",
+        "label",
+        "category",
+        "durationSec",
+        "fingerprintHash",
+        "headFingerprint",
+        "tailFingerprint",
+        "fullFingerprint",
+        "hitCount",
+        "sourceType",
+        "lastMatchedAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomRssFeed": {
+      "title": "CustomRssFeed",
+      "description": "User-saved custom RSS 2.0 podcast feed configuration exported from a Google Drive folder or selected audio files.",
+      "type": "object",
+      "properties": {
+        "feedId": {
+          "type": "string",
+          "description": "Unique RSS feed document identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who owns this custom RSS feed.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "description": "Podcast feed title shown in RSS readers.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "description": "Podcast feed summary/description.",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "author": {
+          "type": "string",
+          "description": "Feed author or network name.",
+          "minLength": 0,
+          "maxLength": 200
+        },
+        "category": {
+          "type": "string",
+          "description": "iTunes podcast category name.",
+          "minLength": 0,
+          "maxLength": 100
+        },
+        "language": {
+          "type": "string",
+          "description": "BCP-47 language code (e.g. en-us).",
+          "minLength": 2,
+          "maxLength": 16
+        },
+        "artworkUrl": {
+          "type": "string",
+          "description": "Optional public image URL for podcast cover art.",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "folderId": {
+          "type": "string",
+          "description": "Source Google Drive folder ID.",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "folderName": {
+          "type": "string",
+          "description": "Source Google Drive folder display name.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "selectionMode": {
+          "type": "string",
+          "description": "Whether the feed includes every audio file in the folder or only picked file IDs.",
+          "enum": ["folder", "files"],
+          "minLength": 4,
+          "maxLength": 16
+        },
+        "fileIds": {
+          "type": "array",
+          "description": "Ordered list of Google Drive audio file IDs included in the feed (capped at 200)."
+        },
+        "episodeCount": {
+          "type": "number",
+          "description": "Number of episodes included in the last generated RSS XML."
+        },
+        "rssFileName": {
+          "type": "string",
+          "description": "Generated RSS XML filename (e.g. my_podcast_feed.xml).",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "driveFileId": {
+          "type": "string",
+          "description": "Google Drive file ID of the uploaded RSS XML file, if saved to Drive.",
+          "minLength": 0,
+          "maxLength": 256
+        },
+        "driveFileLink": {
+          "type": "string",
+          "description": "Google Drive web view link for the uploaded RSS XML file.",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "driveDirectDownloadUrl": {
+          "type": "string",
+          "description": "Direct Drive download link for the uploaded RSS XML file.",
+          "minLength": 0,
+          "maxLength": 1024
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the custom RSS feed was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the custom RSS feed was last rebuilt or updated."
+        }
+      },
+      "required": [
+        "feedId",
+        "ownerId",
+        "title",
+        "description",
+        "author",
+        "category",
+        "language",
+        "folderId",
+        "folderName",
+        "selectionMode",
+        "episodeCount",
+        "rssFileName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ShowProfile": {
+      "title": "ShowProfile",
+      "description": "Per-show recurring cast speaker voice roster storing up to 15 normalized 256-d voice embedding vectors.",
+      "type": "object",
+      "properties": {
+        "showSlug": {
+          "type": "string",
+          "description": "Sanitized URL-safe show identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who owns this show profile.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "showName": {
+          "type": "string",
+          "description": "Human-readable podcast show name.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "castEmbeddings": {
+          "type": "array",
+          "description": "Up to 15 enrolled recurring cast speaker embeddings (voiceId, label, 256-d normalized vector, episodeCount, lastSeenAt)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the show profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the show profile was last updated."
+        }
+      },
+      "required": [
+        "showSlug",
+        "ownerId",
+        "showName",
+        "castEmbeddings",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CandidateVoice": {
+      "title": "CandidateVoice",
+      "description": "Unverified recurring speaker voice cluster centroid awaiting 2-episode auto-promotion or manual enrollment.",
+      "type": "object",
+      "properties": {
+        "candidateVoiceId": {
+          "type": "string",
+          "description": "Unique candidate voice cluster identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "showSlug": {
+          "type": "string",
+          "description": "Parent show profile slug.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "description": "Provisional speaker label (e.g. Candidate Speaker 1).",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "vector": {
+          "type": "array",
+          "description": "Normalized 256-dimensional speaker embedding centroid."
+        },
+        "episodeCount": {
+          "type": "number",
+          "description": "Number of distinct episodes where this voice cluster matched (>= 0.75 cosine similarity)."
+        },
+        "seenEpisodeKeys": {
+          "type": "array",
+          "description": "Bounded list of distinct episode keys where this candidate voice was observed (max 20)."
+        },
+        "sampleStartSec": {
+          "type": "number",
+          "description": "Start timestamp in seconds of a representative speech sample."
+        },
+        "sampleEndSec": {
+          "type": "number",
+          "description": "End timestamp in seconds of a representative speech sample."
+        },
+        "lastSeenAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this candidate voice was last observed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this candidate voice was first observed."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this candidate voice was last updated."
+        }
+      },
+      "required": [
+        "candidateVoiceId",
+        "ownerId",
+        "showSlug",
+        "label",
+        "vector",
+        "episodeCount",
+        "seenEpisodeKeys",
+        "sampleStartSec",
+        "sampleEndSec",
+        "lastSeenAt",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/jobs/{jobId}": {
+      "schema": {
+        "$ref": "#/entities/PodcastJob"
+      },
+      "description": "Stores asynchronous podcast ad-stripping pipeline jobs scoped to each authenticated user."
+    },
+    "/users/{uid}/ad_signatures/{signatureId}": {
+      "schema": {
+        "$ref": "#/entities/AdSignature"
+      },
+      "description": "User-scoped library of learned acoustic ad and jingle signatures for zero-token Stage 1 auto-stripping."
+    },
+    "/users/{uid}/rss_feeds/{feedId}": {
+      "schema": {
+        "$ref": "#/entities/CustomRssFeed"
+      },
+      "description": "User-scoped custom RSS feed definitions built from Google Drive folders or specific Drive audio files."
+    },
+    "/users/{uid}/show_profiles/{showSlug}": {
+      "schema": {
+        "$ref": "#/entities/ShowProfile"
+      },
+      "description": "Per-show recurring cast voice roster storing up to 15 normalized 256-d speaker embeddings."
+    },
+    "/users/{uid}/show_profiles/{showSlug}/candidate_voices/{candidateVoiceId}": {
+      "schema": {
+        "$ref": "#/entities/CandidateVoice"
+      },
+      "description": "Temporary unverified speaker cluster centroids tracked across episodes before 2-episode auto-promotion."
+    }
+  }
+}

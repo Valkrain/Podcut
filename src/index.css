@@ -1,0 +1,214 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Outfit', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-mono: 'JetBrains Mono', monospace;
+    --studio-bg: #220d3b;
+    --studio-surface: #2e1450;
+    --studio-well: #17072b;
+    --studio-border: #532b88;
+    --studio-accent: #8e12d4;
+  }
+
+  html {
+    font-size: 16px;
+    overflow-x: hidden;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  /* Android & Low-Vision Readability Scales */
+  html.text-scale-lg {
+    font-size: 18px;
+  }
+
+  html.text-scale-xl {
+    font-size: 20.5px;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--studio-bg);
+    color: #fcfaff;
+    overflow-x: hidden;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono, .tabular-nums {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Lift tiny hardcoded pixel text & dim muted purple text for effortless reading on Android */
+html.text-scale-lg .text-\[10px\],
+html.text-scale-lg .text-\[11px\] {
+  font-size: 0.8125rem !important;
+  line-height: 1.4 !important;
+}
+
+html.text-scale-lg .text-xs {
+  font-size: 0.875rem !important;
+  line-height: 1.45 !important;
+}
+
+html.text-scale-xl .text-\[10px\],
+html.text-scale-xl .text-\[11px\] {
+  font-size: 0.875rem !important;
+  line-height: 1.45 !important;
+}
+
+html.text-scale-xl .text-xs {
+  font-size: 0.95rem !important;
+  line-height: 1.5 !important;
+}
+
+/* High-contrast boost for secondary lavender text in Large / XL modes */
+html.text-scale-lg .text-purple-200\/75,
+html.text-scale-xl .text-purple-200\/75,
+html.text-scale-lg .text-purple-200\/80,
+html.text-scale-xl .text-purple-200\/80 {
+  color: #efe4ff !important;
+}
+
+html.text-scale-lg .text-purple-300\/60,
+html.text-scale-xl .text-purple-300\/60,
+html.text-scale-lg .text-purple-300\/70,
+html.text-scale-xl .text-purple-300\/70 {
+  color: #e4d2ff !important;
+}
+
+html.text-scale-lg .text-purple-200,
+html.text-scale-xl .text-purple-200 {
+  color: #f6efff !important;
+}
+
+/* Ensure crisp touch targets and prevent horizontal clipping on narrow screens */
+.fixed.inset-0.overflow-y-auto {
+  height: 100dvh;
+  max-height: 100dvh;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+}
+
+.fixed.inset-0.overflow-y-auto > div {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 640px) {
+  button,
+  a,
+  input[type='checkbox'] {
+    touch-action: manipulation;
+  }
+}
+
+/* Custom purple studio scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #17072b;
+}
+::-webkit-scrollbar-thumb {
+  background: #6b35b3;
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #8e12d4;
+}
+
+/* Official Sign in with Google Material Button */
+.gsi-material-button {
+  -moz-user-select: none;
+  -webkit-user-select: none;
+  -ms-user-select: none;
+  -webkit-appearance: none;
+  background-color: #ffffff;
+  background-image: none;
+  border: 1px solid #747775;
+  -webkit-border-radius: 6px;
+  border-radius: 6px;
+  -webkit-box-sizing: border-box;
+  box-sizing: border-box;
+  color: #1f1f1f;
+  cursor: pointer;
+  font-family: 'Plus Jakarta Sans', 'Roboto', arial, sans-serif;
+  font-size: 13px;
+  height: 38px;
+  letter-spacing: 0.25px;
+  outline: none;
+  overflow: hidden;
+  padding: 0 14px;
+  position: relative;
+  text-align: center;
+  -webkit-transition: background-color .218s, border-color .218s, box-shadow .218s;
+  transition: background-color .218s, border-color .218s, box-shadow .218s;
+  vertical-align: middle;
+  white-space: nowrap;
+  width: auto;
+  max-width: 400px;
+  min-width: min-content;
+}
+
+.gsi-material-button .gsi-material-button-icon {
+  height: 18px;
+  margin-right: 10px;
+  min-width: 18px;
+  width: 18px;
+}
+
+.gsi-material-button .gsi-material-button-content-wrapper {
+  -webkit-align-items: center;
+  align-items: center;
+  display: flex;
+  -webkit-flex-direction: row;
+  flex-direction: row;
+  -webkit-flex-wrap: nowrap;
+  flex-wrap: nowrap;
+  height: 100%;
+  justify-content: space-between;
+  position: relative;
+  width: 100%;
+}
+
+.gsi-material-button .gsi-material-button-contents {
+  -webkit-flex-grow: 1;
+  flex-grow: 1;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: top;
+}
+
+.gsi-material-button .gsi-material-button-state {
+  -webkit-transition: opacity .218s;
+  transition: opacity .218s;
+  bottom: 0;
+  left: 0;
+  opacity: 0;
+  position: absolute;
+  right: 0;
+  top: 0;
+}
+
+.gsi-material-button:disabled {
+  cursor: default;
+  background-color: #ffffff61;
+  border-color: #1f1f1f1f;
+}
+
+.gsi-material-button:not(:disabled):hover {
+  -webkit-box-shadow: 0 1px 2px 0 rgba(60, 64, 67, .30), 0 1px 3px 1px rgba(60, 64, 67, .15);
+  box-shadow: 0 1px 2px 0 rgba(60, 64, 67, .30), 0 1px 3px 1px rgba(60, 64, 67, .15);
+}
+

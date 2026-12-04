@@ -1,0 +1,6 @@
+{
+  "name": "PodCut Studio",
+  "description": "AI-powered podcast ad-stripping and audio mastering workbench that automatically detects network ads and theme music, provides interactive waveform timeline adjustments, and exports clean WAV audio and timestamped transcripts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
