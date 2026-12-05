@@ -4,8 +4,10 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
+import { hasGeminiApiKey } from './server/gemini.ts';
 import { registerPipelineRoutes } from './server/pipeline.ts';
 import { registerRssRoutes } from './server/rss.ts';
+import { registerSignatureAuditRoutes } from './server/signatureAudit.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,12 +22,13 @@ async function startServer(): Promise<void> {
   app.get('/api/health', (_req, res) => {
     res.json({
       status: 'ok',
-      geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
+      geminiConfigured: hasGeminiApiKey(),
     });
   });
 
   registerPipelineRoutes(app);
   registerRssRoutes(app);
+  registerSignatureAuditRoutes(app);
 
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({

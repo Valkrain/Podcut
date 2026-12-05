@@ -23,13 +23,25 @@ export interface FinalAdReviewItem {
   signedPreviewUrl: string;
   selectedForCut?: boolean;
   saveAsSignature?: boolean;
+  beforeAdWords?: string;
   firstAdWords?: string;
   lastAdWords?: string;
+  afterAdWords?: string;
+  startEdgeQuality?: 'clean-pause' | 'tight-review';
+  endEdgeQuality?: 'clean-pause' | 'tight-review';
+  startEdgeNote?: string;
+  endEdgeNote?: string;
+  nearbyStartPauses?: number[];
+  nearbyEndPauses?: number[];
+  isBackToBackSpot?: boolean;
+  manuallyNudged?: boolean;
   originalStartSec?: number;
   originalEndSec?: number;
 }
 
 export type ActiveTab = 'drive-batch' | 'signatures' | 'rss';
+
+export type AiModelMode = 'balanced' | 'flash-lite' | 'groq';
 
 export interface DriveFileInfo {
   id: string;
@@ -42,6 +54,26 @@ export interface DriveFileInfo {
 export interface DriveFolderInfo {
   id: string;
   name: string;
+}
+
+export type PipelinePhaseKey =
+  | 'ingest'
+  | 'stage1'
+  | 'stage2'
+  | 'stage3'
+  | 'stage4';
+
+export interface JobLiveProgress {
+  phase: PipelinePhaseKey;
+  percent: number;
+  subLabel: string;
+  detail?: string;
+  waitingOn?: string;
+  subCurrent?: number;
+  subTotal?: number;
+  hitsFound?: number;
+  phaseStartedAt?: number;
+  jobStartedAt?: number;
 }
 
 export interface PodcastPipelineJob {
@@ -58,6 +90,7 @@ export interface PodcastPipelineJob {
     | 'failed'
     | 'cancelled';
   stage: string;
+  progress?: JobLiveProgress;
   showName?: string;
   episodeTitle: string;
   originalFileName?: string;
@@ -86,8 +119,12 @@ export interface PodcastPipelineJob {
   estimatedFullFileTokens?: number;
   errorMessage?: string;
   recoveryAvailable?: boolean;
+  isHighDemandError?: boolean;
+  retryScheduledAt?: number;
+  retryAttemptCount?: number;
   approvalRequired?: boolean;
   pendingApprovalCount?: number;
+  aiModelMode?: AiModelMode;
   createdAt?: unknown;
   updatedAt?: unknown;
 }
@@ -96,6 +133,7 @@ export interface AdSignature {
   signatureId: string;
   ownerId: string;
   showName: string;
+  networkName?: string;
   label: string;
   category: SegmentCategory;
   durationSec: number;
@@ -109,6 +147,71 @@ export interface AdSignature {
   lastMatchedAt?: unknown;
   createdAt?: unknown;
   updatedAt?: unknown;
+}
+
+export type SignatureBoundaryStatus =
+  | 'crisp'
+  | 'needs-trim'
+  | 'incomplete-start'
+  | 'incomplete-end'
+  | 'incomplete-both'
+  | 'not-an-ad'
+  | 'no-audio';
+
+export interface SignatureAuditInspection {
+  signatureId: string;
+  showName: string;
+  label: string;
+  category: SegmentCategory;
+  durationSec: number;
+  hitCount: number;
+  hasAudio: boolean;
+  isV2Fingerprint: boolean;
+  driveSignatureFileLink?: string;
+  sponsorOrJingleName: string;
+  suggestedCleanLabel: string;
+  transcriptStart: string;
+  transcriptEnd: string;
+  fullSummary: string;
+  hasMissingBeginning: boolean;
+  hasMissingEnding: boolean;
+  hasConversationBleedStart: boolean;
+  hasConversationBleedEnd: boolean;
+  recommendedTrimStartSec: number;
+  recommendedTrimEndSec: number;
+  trimmedDurationSec: number;
+  boundaryStatus: SignatureBoundaryStatus;
+  boundaryNotes: string;
+  confidence: number;
+}
+
+export interface SignatureDuplicateGroup {
+  groupId: string;
+  groupTitle: string;
+  keepSignatureId: string;
+  removeSignatureIds: string[];
+  reason: string;
+  combinedHitCount: number;
+  audioVerified: boolean;
+}
+
+export interface SignatureAuditSummary {
+  totalChecked: number;
+  withAudioCount: number;
+  duplicateGroupsCount: number;
+  duplicatesToRemoveCount: number;
+  needsTrimCount: number;
+  incompleteCount: number;
+  crispCount: number;
+}
+
+export interface SignatureAuditReport {
+  sessionId: string;
+  previewExp: string;
+  previewSig: string;
+  summary: SignatureAuditSummary;
+  inspections: SignatureAuditInspection[];
+  duplicateGroups: SignatureDuplicateGroup[];
 }
 
 export type RssSelectionMode = 'folder' | 'files';
@@ -168,6 +271,42 @@ export interface RssExportResult {
     fileName: string;
     reason: string;
   }>;
+}
+
+export interface RssFeedEpisodeCandidate {
+  id: string;
+  title: string;
+  audioUrl: string;
+  pubDate?: string;
+  publishedAtMs?: number;
+  durationSec?: number;
+  durationLabel?: string;
+  episodeNumber?: string;
+  seasonNumber?: string;
+  summary?: string;
+  mimeType?: string;
+  byteLength?: number;
+}
+
+export interface InspectedRssFeedResult {
+  feedUrl: string;
+  showName: string;
+  feedDescription?: string;
+  totalItemCount: number;
+  episodes: RssFeedEpisodeCandidate[];
+}
+
+export interface SavedSourceFeed {
+  sourceFeedId: string;
+  ownerId: string;
+  feedUrl: string;
+  showName: string;
+  feedDescription?: string;
+  episodeCount: number;
+  processedEpisodeIds?: string[];
+  lastBrowsedAt?: unknown;
+  createdAt?: unknown;
+  updatedAt?: unknown;
 }
 
 export const CATEGORY_META: Record<

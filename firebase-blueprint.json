@@ -246,6 +246,12 @@
           "minLength": 1,
           "maxLength": 300
         },
+        "networkName": {
+          "type": "string",
+          "description": "Optional podcast hosting or ad-insertion network name (e.g., Megaphone, Acast, ART19) used for tiered Stage 1 prioritization.",
+          "minLength": 0,
+          "maxLength": 150
+        },
         "label": {
           "type": "string",
           "description": "Human-readable label or reason for the ad or jingle.",
@@ -609,6 +615,78 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "SavedSourceFeed": {
+      "title": "SavedSourceFeed",
+      "description": "User-saved external podcast RSS feed bookmark with processed episode memory for 1-click episode browsing and queuing.",
+      "type": "object",
+      "properties": {
+        "sourceFeedId": {
+          "type": "string",
+          "description": "Unique saved source feed identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user who saved this source RSS feed.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "feedUrl": {
+          "type": "string",
+          "description": "External podcast RSS feed URL.",
+          "minLength": 8,
+          "maxLength": 2048
+        },
+        "showName": {
+          "type": "string",
+          "description": "Podcast show title associated with this RSS feed.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "feedDescription": {
+          "type": "string",
+          "description": "Optional summary/description from the RSS channel.",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "episodeCount": {
+          "type": "number",
+          "description": "Total playable episodes discovered on the last feed inspection."
+        },
+        "processedEpisodeIds": {
+          "type": "array",
+          "description": "Bounded list of recently queued or processed episode IDs from this feed (capped at 100)."
+        },
+        "lastBrowsedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this feed was last inspected or used."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this source RSS feed was saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when this source RSS feed was last updated."
+        }
+      },
+      "required": [
+        "sourceFeedId",
+        "ownerId",
+        "feedUrl",
+        "showName",
+        "episodeCount",
+        "lastBrowsedAt",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -629,6 +707,12 @@
         "$ref": "#/entities/CustomRssFeed"
       },
       "description": "User-scoped custom RSS feed definitions built from Google Drive folders or specific Drive audio files."
+    },
+    "/users/{uid}/saved_source_feeds/{sourceFeedId}": {
+      "schema": {
+        "$ref": "#/entities/SavedSourceFeed"
+      },
+      "description": "User-scoped saved external podcast RSS feed bookmarks and processed episode memory."
     },
     "/users/{uid}/show_profiles/{showSlug}": {
       "schema": {

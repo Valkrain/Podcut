@@ -165,6 +165,7 @@ service cloud.firestore {
         'signatureId',
         'ownerId',
         'showName',
+        'networkName',
         'label',
         'category',
         'durationSec',
@@ -202,6 +203,7 @@ service cloud.firestore {
         data.sourceType == 'stage3-auto' ||
         data.sourceType == 'manual-ui'
       ) &&
+      (!('networkName' in data) || (data.networkName is string && data.networkName.size() <= 150)) &&
       (!('driveSignatureFileLink' in data) || (data.driveSignatureFileLink is string && data.driveSignatureFileLink.size() <= 1024)) &&
       data.lastMatchedAt is timestamp &&
       data.createdAt is timestamp &&
@@ -273,6 +275,48 @@ service cloud.firestore {
       (!('driveFileId' in data) || (data.driveFileId is string && data.driveFileId.size() <= 256)) &&
       (!('driveFileLink' in data) || (data.driveFileLink is string && data.driveFileLink.size() <= 1024)) &&
       (!('driveDirectDownloadUrl' in data) || (data.driveDirectDownloadUrl is string && data.driveDirectDownloadUrl.size() <= 1024)) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    // Validation Blueprint for SavedSourceFeed (synchronized with firebase-blueprint.json)
+    function isValidSavedSourceFeed(data, uid) {
+      return data.keys().hasAll([
+        'sourceFeedId',
+        'ownerId',
+        'feedUrl',
+        'showName',
+        'episodeCount',
+        'lastBrowsedAt',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'sourceFeedId',
+        'ownerId',
+        'feedUrl',
+        'showName',
+        'feedDescription',
+        'episodeCount',
+        'processedEpisodeIds',
+        'lastBrowsedAt',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.sourceFeedId is string && data.sourceFeedId.size() >= 1 && data.sourceFeedId.size() <= 128 && data.sourceFeedId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$') &&
+      data.ownerId == uid &&
+      data.ownerId == request.auth.uid &&
+      data.feedUrl is string && data.feedUrl.size() >= 8 && data.feedUrl.size() <= 2048 &&
+      data.showName is string && data.showName.size() >= 1 && data.showName.size() <= 300 &&
+      data.episodeCount is number && data.episodeCount >= 0 && data.episodeCount <= 100000 &&
+      (!('feedDescription' in data) || (data.feedDescription is string && data.feedDescription.size() <= 1000)) &&
+      (!('processedEpisodeIds' in data) || (
+        data.processedEpisodeIds is list &&
+        data.processedEpisodeIds.size() <= 100 &&
+        (data.processedEpisodeIds.size() == 0 || (data.processedEpisodeIds[0] is string && data.processedEpisodeIds[0].size() >= 1 && data.processedEpisodeIds[0].size() <= 256))
+      )) &&
+      data.lastBrowsedAt is timestamp &&
       data.createdAt is timestamp &&
       data.updatedAt is timestamp;
     }
@@ -483,6 +527,7 @@ service cloud.firestore {
           'lastMatchedAt',
           'label',
           'showName',
+          'networkName',
           'driveSignatureFileLink',
           'updatedAt'
         ]);
@@ -539,6 +584,47 @@ service cloud.firestore {
       allow delete: if isSignedIn() &&
         isValidId(uid) &&
         isValidId(feedId) &&
+        request.auth.uid == uid &&
+        existing().ownerId == request.auth.uid;
+    }
+
+    match /users/{uid}/saved_source_feeds/{sourceFeedId} {
+      allow get: if isSignedIn() && isValidId(uid) && isValidId(sourceFeedId) && request.auth.uid == uid && (resource == null || existing().ownerId == request.auth.uid);
+      allow list: if isSignedIn() && isValidId(uid) && request.auth.uid == uid && existing().ownerId == request.auth.uid;
+
+      allow create: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidId(sourceFeedId) &&
+        request.auth.uid == uid &&
+        isValidSavedSourceFeed(incoming(), uid) &&
+        incoming().sourceFeedId == sourceFeedId &&
+        incoming().lastBrowsedAt == request.time &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidId(sourceFeedId) &&
+        request.auth.uid == uid &&
+        isValidSavedSourceFeed(incoming(), uid) &&
+        existing().ownerId == request.auth.uid &&
+        incoming().sourceFeedId == existing().sourceFeedId &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'feedUrl',
+          'showName',
+          'feedDescription',
+          'episodeCount',
+          'processedEpisodeIds',
+          'lastBrowsedAt',
+          'updatedAt'
+        ]);
+
+      allow delete: if isSignedIn() &&
+        isValidId(uid) &&
+        isValidId(sourceFeedId) &&
         request.auth.uid == uid &&
         existing().ownerId == request.auth.uid;
     }

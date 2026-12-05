@@ -1,11 +1,16 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDown,
+  CheckCircle2,
   Fingerprint,
+  Layers,
   Loader2,
+  Magnet,
   Play,
   RotateCcw,
   Scissors,
+  Sparkles,
   Square,
   Trash2,
   Volume2,
@@ -19,7 +24,7 @@ import {
 } from '../types/podcast';
 import { formatTimecode } from '../utils/audioEngine';
 import {
-  getAccessToken,
+  getCachedAccessToken,
   getFirebaseIdToken,
   googleSignIn,
 } from '../utils/googleAuth';
@@ -38,6 +43,8 @@ const CATEGORIES: SegmentCategory[] = [
   'intro-music',
   'outro-music',
 ];
+
+const FINE_NUDGE_DELTAS = [-3, -1, -0.25, 0.25, 1, 3];
 
 export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
   job,
@@ -59,10 +66,18 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
     sig: string;
   } | null>(null);
   const [items, setItems] = useState<FinalAdReviewItem[]>([]);
+  const [checkedTightMap, setCheckedTightMap] = useState<
+    Record<string, boolean>
+  >({});
 
   // Audio preview state
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [playingKey, setPlayingKey] = useState<string | null>(null);
+  const [loadingAudioKey, setLoadingAudioKey] = useState<string | null>(null);
+
+  // Card refs for jumping between tight edges
+  const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const tightJumpIdxRef = useRef<number>(0);
 
   const stopAudio = useCallback(() => {
     if (audioRef.current) {
@@ -71,6 +86,7 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
       audioRef.current = null;
     }
     setPlayingKey(null);
+    setLoadingAudioKey(null);
   }, []);
 
   useEffect(() => {
@@ -86,6 +102,8 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
     setIsLoading(true);
     setErrorMsg(null);
     setConfirmScrap(false);
+    setCheckedTightMap({});
+    tightJumpIdxRef.current = 0;
     setShowNameInput(job.showName || '');
     setEpisodeTitleInput(job.episodeTitle || '');
 
@@ -114,6 +132,7 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
                 typeof it.saveAsSignature === 'boolean'
                   ? it.saveAsSignature
                   : it.source === 'ai',
+              manuallyNudged: false,
             }))
           : [];
         setItems(loadedItems);
@@ -149,22 +168,84 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
   }, [job, stopAudio]);
 
   const buildPreviewUrl = useCallback(
-    (startSec: number, endSec: number, fallbackUrl: string) => {
+    (
+      startSec: number,
+      endSec: number,
+      fallbackUrl: string,
+      cutAt?: number
+    ) => {
       if (!job || !previewAuth) return fallbackUrl;
       const clampedStart = Math.max(0, Number(startSec.toFixed(2)));
       const clampedEnd = Math.max(
         clampedStart + 0.5,
         Number(endSec.toFixed(2))
       );
+      const cutAtParam =
+        typeof cutAt === 'number' && Number.isFinite(cutAt)
+          ? `&cutAt=${encodeURIComponent(String(Number(cutAt.toFixed(2))))}`
+          : '';
       return `/api/pipeline/jobs/${encodeURIComponent(
         job.jobId
       )}/master-preview?start=${encodeURIComponent(
         String(clampedStart)
-      )}&end=${encodeURIComponent(String(clampedEnd))}&exp=${encodeURIComponent(
+      )}&end=${encodeURIComponent(
+        String(clampedEnd)
+      )}${cutAtParam}&exp=${encodeURIComponent(
         previewAuth.exp
-      )}&sig=${encodeURIComponent(previewAuth.sig)}`;
+      )}&sig=${encodeURIComponent(previewAuth.sig)}&v=${Date.now()}`;
     },
     [job, previewAuth]
+  );
+
+  const buildJoinPreviewUrl = useCallback(
+    (startSec: number, endSec: number) => {
+      if (!job || !previewAuth) return null;
+      const clampedStart = Math.max(0, Number(startSec.toFixed(2)));
+      const clampedEnd = Math.max(clampedStart, Number(endSec.toFixed(2)));
+      return `/api/pipeline/jobs/${encodeURIComponent(
+        job.jobId
+      )}/join-preview?start=${encodeURIComponent(
+        String(clampedStart)
+      )}&end=${encodeURIComponent(String(clampedEnd))}&exp=${encodeURIComponent(
+        previewAuth.exp
+      )}&sig=${encodeURIComponent(previewAuth.sig)}&v=${Date.now()}`;
+    },
+    [job, previewAuth]
+  );
+
+  const playUrlWithState = useCallback(
+    (key: string, url: string) => {
+      if (playingKey === key || loadingAudioKey === key) {
+        stopAudio();
+        return;
+      }
+      stopAudio();
+      setErrorMsg(null);
+      setLoadingAudioKey(key);
+      const audio = new Audio(url);
+      audioRef.current = audio;
+      audio.oncanplay = () => {
+        setLoadingAudioKey((cur) => (cur === key ? null : cur));
+      };
+      audio.onplaying = () => {
+        setLoadingAudioKey((cur) => (cur === key ? null : cur));
+        setPlayingKey(key);
+      };
+      audio.onended = () => {
+        setLoadingAudioKey((cur) => (cur === key ? null : cur));
+        setPlayingKey((cur) => (cur === key ? null : cur));
+      };
+      audio.onerror = () => {
+        setLoadingAudioKey((cur) => (cur === key ? null : cur));
+        setPlayingKey((cur) => (cur === key ? null : cur));
+        setErrorMsg('Audio preview failed to load. Please try again.');
+      };
+      void audio.play().catch(() => {
+        setLoadingAudioKey(null);
+        setPlayingKey(null);
+      });
+    },
+    [loadingAudioKey, playingKey, stopAudio]
   );
 
   const playClipRange = useCallback(
@@ -172,29 +253,25 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
       key: string,
       startSec: number,
       endSec: number,
-      fallbackUrl: string
+      fallbackUrl: string,
+      cutAt?: number
     ) => {
-      if (playingKey === key) {
-        stopAudio();
+      const url = buildPreviewUrl(startSec, endSec, fallbackUrl, cutAt);
+      playUrlWithState(key, url);
+    },
+    [buildPreviewUrl, playUrlWithState]
+  );
+
+  const playResultingJoin = useCallback(
+    (key: string, startSec: number, endSec: number) => {
+      const url = buildJoinPreviewUrl(startSec, endSec);
+      if (!url) {
+        setErrorMsg('Join preview token unavailable for this session.');
         return;
       }
-      stopAudio();
-      const url = buildPreviewUrl(startSec, endSec, fallbackUrl);
-      const audio = new Audio(url);
-      audioRef.current = audio;
-      setPlayingKey(key);
-      audio.onended = () => {
-        setPlayingKey((cur) => (cur === key ? null : cur));
-      };
-      audio.onerror = () => {
-        setPlayingKey((cur) => (cur === key ? null : cur));
-        setErrorMsg('Audio clip preview failed to load. Please try again.');
-      };
-      void audio.play().catch(() => {
-        setPlayingKey(null);
-      });
+      playUrlWithState(key, url);
     },
-    [buildPreviewUrl, playingKey, stopAudio]
+    [buildJoinPreviewUrl, playUrlWithState]
   );
 
   const nudgeBound = (
@@ -202,6 +279,7 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
     edge: 'start' | 'end',
     deltaSec: number
   ) => {
+    stopAudio();
     setItems((prev) =>
       prev.map((it) => {
         if (it.itemId !== itemId) return it;
@@ -224,12 +302,57 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
           startSec: nextStart,
           endSec: nextEnd,
           durationSec: Number(Math.max(0.5, nextEnd - nextStart).toFixed(1)),
+          manuallyNudged: true,
+        };
+      })
+    );
+  };
+
+  const snapBoundToPause = (itemId: string, edge: 'start' | 'end') => {
+    stopAudio();
+    setItems((prev) =>
+      prev.map((it) => {
+        if (it.itemId !== itemId) return it;
+        const pauses =
+          edge === 'start'
+            ? it.nearbyStartPauses || []
+            : it.nearbyEndPauses || [];
+        if (pauses.length === 0) return it;
+
+        const currentVal = edge === 'start' ? it.startSec : it.endSec;
+        const validPauses = pauses.filter((p) =>
+          edge === 'start' ? p < it.endSec - 0.5 : p > it.startSec + 0.5
+        );
+        if (validPauses.length === 0) return it;
+
+        // Sort pauses by proximity; if already sitting on the closest pause, cycle to the next nearest one
+        const byProximity = [...validPauses].sort(
+          (a, b) => Math.abs(a - currentVal) - Math.abs(b - currentVal)
+        );
+        const chosen =
+          Math.abs(byProximity[0] - currentVal) <= 0.05 &&
+          byProximity.length > 1
+            ? byProximity[1]
+            : byProximity[0];
+
+        const nextStart =
+          edge === 'start' ? Number(chosen.toFixed(2)) : it.startSec;
+        const nextEnd =
+          edge === 'end' ? Number(chosen.toFixed(2)) : it.endSec;
+
+        return {
+          ...it,
+          startSec: nextStart,
+          endSec: nextEnd,
+          durationSec: Number(Math.max(0.5, nextEnd - nextStart).toFixed(1)),
+          manuallyNudged: true,
         };
       })
     );
   };
 
   const resetItemBounds = (itemId: string) => {
+    stopAudio();
     setItems((prev) =>
       prev.map((it) => {
         if (it.itemId !== itemId) return it;
@@ -240,6 +363,7 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
           startSec: origStart,
           endSec: origEnd,
           durationSec: Number(Math.max(0.5, origEnd - origStart).toFixed(1)),
+          manuallyNudged: false,
         };
       })
     );
@@ -252,10 +376,17 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
     setErrorMsg(null);
 
     try {
-      let accessToken = await getAccessToken();
+      // Synchronous cached token check so popup sign-in preserves mobile user gesture
+      let accessToken = getCachedAccessToken();
       if (!accessToken) {
         const authRes = await googleSignIn();
         accessToken = authRes?.accessToken || null;
+      }
+      if (!accessToken) {
+        setErrorMsg(
+          'Google Drive sign-in was closed before completing. Tap the save button again to connect Google Drive and export your clean episode.'
+        );
+        return;
       }
       const firebaseIdToken = await getFirebaseIdToken();
 
@@ -280,6 +411,7 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
               category: it.category,
               startSec: it.startSec,
               endSec: it.endSec,
+              manuallyNudged: Boolean(it.manuallyNudged),
             })),
           }),
         }
@@ -346,6 +478,28 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
     }
   };
 
+  const tightItemsNeedingReview = useMemo(() => {
+    return items.filter(
+      (it) =>
+        it.selectedForCut &&
+        (it.startEdgeQuality === 'tight-review' ||
+          it.endEdgeQuality === 'tight-review') &&
+        !checkedTightMap[it.itemId] &&
+        !it.manuallyNudged
+    );
+  }, [items, checkedTightMap]);
+
+  const jumpToNextTightEdge = () => {
+    if (tightItemsNeedingReview.length === 0) return;
+    const idx = tightJumpIdxRef.current % tightItemsNeedingReview.length;
+    const target = tightItemsNeedingReview[idx];
+    tightJumpIdxRef.current = idx + 1;
+    const el = cardRefs.current[target.itemId];
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  };
+
   const summary = useMemo(() => {
     const cutItems = items.filter((it) => it.selectedForCut);
     const totalCutSec = cutItems.reduce(
@@ -376,19 +530,17 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
           <div className="space-y-1 min-w-0">
             <div className="text-xs font-mono text-amber-400 flex items-center gap-2">
               <Scissors className="w-4 h-4 shrink-0" />
-              <span>Review &amp; Trim Flagged Ads · Learn &amp; Remove</span>
+              <span>Precision Ad Edge Review · Audition &amp; Cut</span>
             </div>
             <h2 className="font-display text-xl font-bold text-purple-50 break-words">
               {episodeTitleInput || job.episodeTitle}
             </h2>
-            <div className="text-xs font-mono text-purple-200/80 flex flex-wrap items-center gap-x-3 gap-y-1">
-              <span>
-                Episode Length: {formatTimecode(totalDurationSec, false)}
-              </span>
+            <div className="text-xs font-mono text-purple-200/80 flex flex-wrap items-center gap-x-2.5 gap-y-1 tabular-nums">
+              <span>Length {formatTimecode(totalDurationSec, false)}</span>
               <span>·</span>
-              <span>Stage 1 Saved Ads: {summary.stage1Count}</span>
+              <span>Stage 1 Signatures: {summary.stage1Count}</span>
               <span>·</span>
-              <span>Stage 2 AI Ads: {summary.stage2Count}</span>
+              <span>Stage 2 AI Spots: {summary.stage2Count}</span>
             </div>
           </div>
 
@@ -434,6 +586,35 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
           </div>
         </div>
 
+        {/* Tight Edges Review Strip */}
+        {!isLoading && tightItemsNeedingReview.length > 0 && (
+          <div className="p-3.5 rounded-xl bg-amber-950/50 border border-amber-500/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <AlertTriangle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 text-sm">
+                <p className="font-display font-bold text-amber-200">
+                  {tightItemsNeedingReview.length} tight transition
+                  {tightItemsNeedingReview.length === 1 ? '' : 's'} flagged for
+                  edge review
+                </p>
+                <p className="text-xs text-purple-100/85">
+                  These seams touch host speech or a spoken segue closely. Tap
+                  &ldquo;Hear Resulting Join&rdquo; to confirm no dialogue is
+                  clipped before cutting.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={jumpToNextTightEdge}
+              className="min-h-[44px] px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#140526] text-xs font-bold flex items-center justify-center gap-1.5 shrink-0"
+            >
+              <ArrowDown className="w-4 h-4" />
+              <span>Jump to Next Tight Edge</span>
+            </button>
+          </div>
+        )}
+
         {/* Error Banner */}
         {errorMsg && (
           <div className="p-3.5 rounded-lg bg-red-950/70 border border-red-700 text-xs text-red-100 flex items-start justify-between gap-3">
@@ -444,7 +625,7 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
             <button
               type="button"
               onClick={() => setErrorMsg(null)}
-              className="underline font-mono shrink-0"
+              className="underline font-mono shrink-0 min-h-[36px] px-2"
             >
               Dismiss
             </button>
@@ -456,7 +637,7 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
           <div className="py-12 text-center space-y-3">
             <Loader2 className="w-8 h-8 animate-spin text-amber-400 mx-auto" />
             <p className="text-sm text-purple-200">
-              Loading flagged ad clips and audio previews...
+              Loading flagged ad clips and acoustic edge measurements...
             </p>
           </div>
         ) : items.length === 0 ? (
@@ -475,25 +656,49 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
                 CATEGORY_META[item.category] || CATEGORY_META['mid-roll-ad'];
               const isCut = Boolean(item.selectedForCut);
               const isTrimmed =
-                Math.abs(item.startSec - (item.originalStartSec ?? item.startSec)) >=
-                  0.05 ||
+                Boolean(item.manuallyNudged) ||
+                Math.abs(
+                  item.startSec - (item.originalStartSec ?? item.startSec)
+                ) >= 0.05 ||
                 Math.abs(item.endSec - (item.originalEndSec ?? item.endSec)) >=
                   0.05;
+
+              const hasTightStart = item.startEdgeQuality === 'tight-review';
+              const hasTightEnd = item.endEdgeQuality === 'tight-review';
+              const showTightWarning =
+                isCut &&
+                (hasTightStart || hasTightEnd) &&
+                !checkedTightMap[item.itemId] &&
+                !item.manuallyNudged;
+
               const fullKey = `${item.itemId}:full`;
               const startEdgeKey = `${item.itemId}:start`;
               const endEdgeKey = `${item.itemId}:end`;
+              const joinKey = `${item.itemId}:join`;
+
+              const hasStartPauses =
+                Array.isArray(item.nearbyStartPauses) &&
+                item.nearbyStartPauses.length > 0;
+              const hasEndPauses =
+                Array.isArray(item.nearbyEndPauses) &&
+                item.nearbyEndPauses.length > 0;
 
               return (
                 <div
                   key={item.itemId}
+                  ref={(el) => {
+                    cardRefs.current[item.itemId] = el;
+                  }}
                   className={`p-4 rounded-xl border transition-colors space-y-3.5 ${
-                    isCut
-                      ? 'bg-[#17072b] border-amber-500/60'
-                      : 'bg-[#17072b]/65 border-[#532b88] opacity-85'
+                    !isCut
+                      ? 'bg-[#17072b]/65 border-[#532b88] opacity-80'
+                      : showTightWarning
+                      ? 'bg-[#17072b] border-amber-400'
+                      : 'bg-[#17072b] border-[#6b35b3]'
                   }`}
                 >
-                  {/* Top Row: Cut/Keep Toggle + Stage Badge */}
-                  <div className="flex flex-wrap items-center justify-between gap-3">
+                  {/* Top Row: Cut/Keep Toggle + Clean Unboxed Inline Metadata */}
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
                     <label className="inline-flex items-center gap-2.5 min-h-[44px] cursor-pointer select-none">
                       <input
                         type="checkbox"
@@ -511,7 +716,7 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
                         className="w-5 h-5 accent-amber-500 rounded"
                       />
                       <span
-                        className={`font-display font-bold text-sm ${
+                        className={`font-display font-bold text-base ${
                           isCut ? 'text-amber-300' : 'text-purple-200'
                         }`}
                       >
@@ -519,23 +724,70 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
                       </span>
                     </label>
 
-                    <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
-                      <span
-                        className={`px-2 py-1 rounded bg-[#230e40] border border-[#532b88] ${catMeta.textClass}`}
-                      >
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs font-mono tabular-nums">
+                      <span className={catMeta.textClass}>
                         {item.source === 'signature'
-                          ? 'Stage 1: Saved Ad Signature'
-                          : `Stage 2: AI Detected (${Math.round(
-                              item.confidence * 100
-                            )}%)`}
+                          ? 'Stage 1 Signature'
+                          : `Stage 2 AI (${Math.round(item.confidence * 100)}%)`}
                       </span>
-                      <span className="px-2 py-1 rounded bg-[#230e40] border border-[#532b88] text-purple-100 tabular-nums">
+                      <span className="text-purple-400">·</span>
+                      <span className="text-purple-100 font-semibold">
                         {formatTimecode(item.startSec)} →{' '}
                         {formatTimecode(item.endSec)} (
                         {item.durationSec.toFixed(1)}s)
                       </span>
                     </div>
                   </div>
+
+                  {/* Back-to-Back Multi-Spot Notice */}
+                  {item.isBackToBackSpot && (
+                    <div className="flex items-center gap-2 text-xs font-mono text-purple-200/90">
+                      <Layers className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span>
+                        Back-to-back spot · learns its own signature &amp;
+                        renders gapless with adjacent ad
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Explicit Labeled Tight-Edge Review Banner */}
+                  {showTightWarning && (
+                    <div className="p-3 rounded-lg bg-amber-950/60 border border-amber-500/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                      <div className="flex items-start gap-2 text-xs text-amber-100 min-w-0">
+                        <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                        <div className="space-y-0.5">
+                          <div className="font-bold text-amber-300">
+                            Tight Edge Review Needed (
+                            {hasTightStart && hasTightEnd
+                              ? 'Start & End Seams'
+                              : hasTightStart
+                              ? 'Start Seam'
+                              : 'End Seam'}
+                            )
+                          </div>
+                          {hasTightStart && item.startEdgeNote && (
+                            <div>Start: {item.startEdgeNote}</div>
+                          )}
+                          {hasTightEnd && item.endEdgeNote && (
+                            <div>End: {item.endEdgeNote}</div>
+                          )}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCheckedTightMap((prev) => ({
+                            ...prev,
+                            [item.itemId]: true,
+                          }))
+                        }
+                        className="min-h-[44px] px-3 py-2 rounded-lg bg-[#230e40] hover:bg-[#3b1b66] border border-amber-500/60 text-amber-200 text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0"
+                      >
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Mark Checked</span>
+                      </button>
+                    </div>
+                  )}
 
                   {/* Label + Category Row */}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
@@ -578,173 +830,273 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
                     </select>
                   </div>
 
-                  {/* Reason & Word Anchors */}
-                  <div className="space-y-1.5 text-xs text-purple-200/80">
+                  {/* Reason & Flanking Seam Word Anchors */}
+                  <div className="space-y-2 text-xs text-purple-200/85">
                     <p>{item.reason}</p>
-                    {(item.firstAdWords || item.lastAdWords) && (
-                      <div className="flex flex-wrap gap-2 font-mono text-[11px]">
-                        {item.firstAdWords && (
-                          <span className="px-2 py-1 rounded bg-[#230e40] border border-[#532b88] text-amber-200">
-                            Starts: &ldquo;{item.firstAdWords}&rdquo;
-                          </span>
+                    {(item.beforeAdWords ||
+                      item.firstAdWords ||
+                      item.lastAdWords ||
+                      item.afterAdWords) && (
+                      <div className="p-2.5 rounded-lg bg-[#230e40]/75 border border-[#532b88] space-y-1.5 font-mono text-xs leading-relaxed">
+                        {(item.beforeAdWords || item.firstAdWords) && (
+                          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                            <span className="text-purple-300 font-semibold">
+                              Opening seam:
+                            </span>
+                            {item.beforeAdWords && (
+                              <span className="text-emerald-300">
+                                Kept &ldquo;{item.beforeAdWords}&rdquo;
+                              </span>
+                            )}
+                            {item.beforeAdWords && item.firstAdWords && (
+                              <span className="text-purple-400">→</span>
+                            )}
+                            {item.firstAdWords && (
+                              <span className="text-amber-300">
+                                Cut starts &ldquo;{item.firstAdWords}&rdquo;
+                              </span>
+                            )}
+                          </div>
                         )}
-                        {item.lastAdWords && (
-                          <span className="px-2 py-1 rounded bg-[#230e40] border border-[#532b88] text-emerald-200">
-                            Ends: &ldquo;{item.lastAdWords}&rdquo;
-                          </span>
+                        {(item.lastAdWords || item.afterAdWords) && (
+                          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
+                            <span className="text-purple-300 font-semibold">
+                              Closing seam:
+                            </span>
+                            {item.lastAdWords && (
+                              <span className="text-amber-300">
+                                Cut ends &ldquo;{item.lastAdWords}&rdquo;
+                              </span>
+                            )}
+                            {item.lastAdWords && item.afterAdWords && (
+                              <span className="text-purple-400">→</span>
+                            )}
+                            {item.afterAdWords && (
+                              <span className="text-emerald-300">
+                                Resumes &ldquo;{item.afterAdWords}&rdquo;
+                              </span>
+                            )}
+                          </div>
                         )}
                       </div>
                     )}
                   </div>
 
-                  {/* Playback Controls: Full + Start Edge + End Edge */}
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        playClipRange(
-                          fullKey,
-                          item.startSec,
-                          item.endSec,
-                          item.signedPreviewUrl
-                        )
-                      }
-                      className={`min-h-[44px] px-3.5 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-colors ${
-                        playingKey === fullKey
-                          ? 'bg-amber-500 text-[#140526] border-amber-400'
-                          : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-300'
-                      }`}
-                    >
-                      {playingKey === fullKey ? (
-                        <>
-                          <Square className="w-3.5 h-3.5 fill-current" />
-                          <span>Stop</span>
-                        </>
-                      ) : (
-                        <>
-                          <Play className="w-3.5 h-3.5 fill-current" />
-                          <span>Play Full Clip</span>
-                        </>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        playClipRange(
-                          startEdgeKey,
-                          Math.max(0, item.startSec - 2),
-                          Math.min(
-                            totalDurationSec || item.endSec + 2,
-                            item.startSec + 4
-                          ),
-                          item.signedPreviewUrl
-                        )
-                      }
-                      className={`min-h-[44px] px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-colors ${
-                        playingKey === startEdgeKey
-                          ? 'bg-emerald-500 text-[#140526] border-emerald-400'
-                          : 'bg-[#230e40] hover:bg-[#3b1b66] border-[#6b35b3] text-purple-100'
-                      }`}
-                    >
-                      <Volume2 className="w-3.5 h-3.5" />
-                      <span>
-                        {playingKey === startEdgeKey
-                          ? 'Stop Edge'
-                          : 'Play Start Edge'}
-                      </span>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        playClipRange(
-                          endEdgeKey,
-                          Math.max(0, item.endSec - 4),
-                          Math.min(
-                            totalDurationSec || item.endSec + 2,
-                            item.endSec + 2
-                          ),
-                          item.signedPreviewUrl
-                        )
-                      }
-                      className={`min-h-[44px] px-3 py-2 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition-colors ${
-                        playingKey === endEdgeKey
-                          ? 'bg-emerald-500 text-[#140526] border-emerald-400'
-                          : 'bg-[#230e40] hover:bg-[#3b1b66] border-[#6b35b3] text-purple-100'
-                      }`}
-                    >
-                      <Volume2 className="w-3.5 h-3.5" />
-                      <span>
-                        {playingKey === endEdgeKey
-                          ? 'Stop Edge'
-                          : 'Play End Edge'}
-                      </span>
-                    </button>
-
-                    {isTrimmed && (
+                  {/* 4 Audio Audition Buttons: Full Ad, Start Seam, End Seam, Resulting Join */}
+                  <div className="space-y-1.5">
+                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
                       <button
                         type="button"
-                        onClick={() => resetItemBounds(item.itemId)}
-                        className="min-h-[44px] px-3 py-2 rounded-lg text-xs font-mono bg-[#230e40] hover:bg-[#3b1b66] border border-[#532b88] text-purple-200 flex items-center gap-1.5"
+                        onClick={() =>
+                          playClipRange(
+                            fullKey,
+                            item.startSec,
+                            item.endSec,
+                            item.signedPreviewUrl
+                          )
+                        }
+                        className={`min-h-[44px] px-3 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 border transition-colors ${
+                          playingKey === fullKey
+                            ? 'bg-amber-500 text-[#140526] border-amber-400'
+                            : 'bg-[#230e40] hover:bg-[#3b1b66] border-[#6b35b3] text-purple-100'
+                        }`}
                       >
-                        <RotateCcw className="w-3.5 h-3.5" />
-                        <span>Reset Trim</span>
+                        {loadingAudioKey === fullKey ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : playingKey === fullKey ? (
+                          <Square className="w-3.5 h-3.5 fill-current" />
+                        ) : (
+                          <Play className="w-3.5 h-3.5 fill-current" />
+                        )}
+                        <span>
+                          {playingKey === fullKey ? 'Stop Ad' : 'Play Full Ad'}
+                        </span>
                       </button>
-                    )}
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          playClipRange(
+                            startEdgeKey,
+                            Math.max(0, item.startSec - 2.5),
+                            Math.min(
+                              totalDurationSec || item.endSec + 2.5,
+                              item.startSec + 2.5
+                            ),
+                            item.signedPreviewUrl,
+                            item.startSec
+                          )
+                        }
+                        className={`min-h-[44px] px-3 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 border transition-colors ${
+                          playingKey === startEdgeKey
+                            ? 'bg-emerald-500 text-[#140526] border-emerald-400'
+                            : 'bg-[#230e40] hover:bg-[#3b1b66] border-[#6b35b3] text-purple-100'
+                        }`}
+                      >
+                        {loadingAudioKey === startEdgeKey ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Volume2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {playingKey === startEdgeKey
+                            ? 'Stop Start'
+                            : 'Hear Start Seam'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          playClipRange(
+                            endEdgeKey,
+                            Math.max(0, item.endSec - 2.5),
+                            Math.min(
+                              totalDurationSec || item.endSec + 2.5,
+                              item.endSec + 2.5
+                            ),
+                            item.signedPreviewUrl,
+                            item.endSec
+                          )
+                        }
+                        className={`min-h-[44px] px-3 py-2 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 border transition-colors ${
+                          playingKey === endEdgeKey
+                            ? 'bg-emerald-500 text-[#140526] border-emerald-400'
+                            : 'bg-[#230e40] hover:bg-[#3b1b66] border-[#6b35b3] text-purple-100'
+                        }`}
+                      >
+                        {loadingAudioKey === endEdgeKey ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Volume2 className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {playingKey === endEdgeKey
+                            ? 'Stop End'
+                            : 'Hear End Seam'}
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          playResultingJoin(joinKey, item.startSec, item.endSec)
+                        }
+                        className={`min-h-[44px] px-3 py-2 rounded-lg text-xs font-bold flex items-center justify-center gap-1.5 border transition-colors ${
+                          playingKey === joinKey
+                            ? 'bg-amber-400 text-[#140526] border-amber-300'
+                            : 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-500/60 text-amber-200'
+                        }`}
+                      >
+                        {loadingAudioKey === joinKey ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : playingKey === joinKey ? (
+                          <Square className="w-3.5 h-3.5 fill-current" />
+                        ) : (
+                          <Sparkles className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {loadingAudioKey === joinKey
+                            ? 'Rendering Join...'
+                            : playingKey === joinKey
+                            ? 'Stop Join'
+                            : 'Hear Resulting Join'}
+                        </span>
+                      </button>
+                    </div>
+                    <p className="text-[11px] font-mono text-purple-300/80">
+                      Start &amp; End Seam chime softly at the exact cut point ·
+                      Hear Resulting Join plays the exact final splice.
+                    </p>
                   </div>
 
-                  {/* Trim Nudge Controls */}
+                  {/* Fine-Grain Trim Nudge Controls + Snap to Pause */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-lg bg-[#230e40]/80 border border-[#532b88]">
-                    <div className="space-y-1.5">
-                      <div className="text-xs font-mono text-purple-200/80 flex items-center justify-between">
-                        <span>Start Boundary</span>
+                    {/* Start Boundary Controls */}
+                    <div className="space-y-2">
+                      <div className="text-xs font-mono text-purple-200/85 flex items-center justify-between gap-2">
+                        <span>
+                          Start Boundary
+                          {hasTightStart ? ' · Tight' : ' · Clean Pause'}
+                        </span>
                         <strong className="text-amber-300 tabular-nums">
                           {formatTimecode(item.startSec)}
                         </strong>
                       </div>
-                      <div className="grid grid-cols-4 gap-1.5">
-                        {[-5, -1, 1, 5].map((delta) => (
+                      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] font-mono text-purple-300/85">
+                        <span>← Earlier (cut missed ad)</span>
+                        <span>Later (keep speech) →</span>
+                      </div>
+                      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                        {FINE_NUDGE_DELTAS.map((delta) => (
                           <button
                             key={delta}
                             type="button"
                             onClick={() =>
                               nudgeBound(item.itemId, 'start', delta)
                             }
-                            className="min-h-[44px] rounded-lg bg-[#17072b] hover:bg-[#3b1b66] border border-[#6b35b3] font-mono text-xs font-semibold text-purple-100"
+                            className="min-h-[44px] rounded-lg bg-[#17072b] hover:bg-[#3b1b66] border border-[#6b35b3] font-mono text-xs font-semibold text-purple-100 tabular-nums"
                           >
                             {delta > 0 ? `+${delta}s` : `${delta}s`}
                           </button>
                         ))}
                       </div>
+                      {hasStartPauses && (
+                        <button
+                          type="button"
+                          onClick={() => snapBoundToPause(item.itemId, 'start')}
+                          className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#17072b] hover:bg-[#3b1b66] border border-[#532b88] text-xs font-mono text-purple-100 flex items-center justify-center gap-1.5"
+                        >
+                          <Magnet className="w-3.5 h-3.5 text-amber-400" />
+                          <span>Snap Start to Nearest Pause</span>
+                        </button>
+                      )}
                     </div>
 
-                    <div className="space-y-1.5">
-                      <div className="text-xs font-mono text-purple-200/80 flex items-center justify-between">
-                        <span>End Boundary</span>
+                    {/* End Boundary Controls */}
+                    <div className="space-y-2">
+                      <div className="text-xs font-mono text-purple-200/85 flex items-center justify-between gap-2">
+                        <span>
+                          End Boundary
+                          {hasTightEnd ? ' · Tight' : ' · Clean Pause'}
+                        </span>
                         <strong className="text-emerald-300 tabular-nums">
                           {formatTimecode(item.endSec)}
                         </strong>
                       </div>
-                      <div className="grid grid-cols-4 gap-1.5">
-                        {[-5, -1, 1, 5].map((delta) => (
+                      <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] font-mono text-purple-300/85">
+                        <span>← Earlier (keep speech)</span>
+                        <span>Later (cut missed ad) →</span>
+                      </div>
+                      <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                        {FINE_NUDGE_DELTAS.map((delta) => (
                           <button
                             key={delta}
                             type="button"
                             onClick={() =>
                               nudgeBound(item.itemId, 'end', delta)
                             }
-                            className="min-h-[44px] rounded-lg bg-[#17072b] hover:bg-[#3b1b66] border border-[#6b35b3] font-mono text-xs font-semibold text-purple-100"
+                            className="min-h-[44px] rounded-lg bg-[#17072b] hover:bg-[#3b1b66] border border-[#6b35b3] font-mono text-xs font-semibold text-purple-100 tabular-nums"
                           >
                             {delta > 0 ? `+${delta}s` : `${delta}s`}
                           </button>
                         ))}
                       </div>
+                      {hasEndPauses && (
+                        <button
+                          type="button"
+                          onClick={() => snapBoundToPause(item.itemId, 'end')}
+                          className="w-full min-h-[44px] px-3 py-2 rounded-lg bg-[#17072b] hover:bg-[#3b1b66] border border-[#532b88] text-xs font-mono text-purple-100 flex items-center justify-center gap-1.5"
+                        >
+                          <Magnet className="w-3.5 h-3.5 text-emerald-400" />
+                          <span>Snap End to Nearest Pause</span>
+                        </button>
+                      )}
                     </div>
                   </div>
 
-                  {/* Save as Ad Signature Row */}
-                  <div className="pt-1">
+                  {/* Save as Ad Signature + Reset Trim Row */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                     {item.source === 'ai' ? (
                       <label
                         className={`inline-flex items-center gap-2 min-h-[44px] text-xs select-none ${
@@ -779,9 +1131,24 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
                       <div className="text-xs font-mono text-emerald-300 flex items-center gap-1.5 min-h-[36px]">
                         <Fingerprint className="w-4 h-4 shrink-0" />
                         <span>
-                          Matched previously saved Stage 1 Ad Signature (0 AI
-                          tokens)
+                          Matched saved Stage 1 Ad Signature (0 AI tokens)
                         </span>
+                      </div>
+                    )}
+
+                    {isTrimmed && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[11px] font-mono text-amber-300">
+                          Custom trim locked · rendered at exact timestamps
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => resetItemBounds(item.itemId)}
+                          className="min-h-[44px] px-3 py-2 rounded-lg text-xs font-mono bg-[#230e40] hover:bg-[#3b1b66] border border-[#532b88] text-purple-200 flex items-center gap-1.5"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          <span>Reset Trim</span>
+                        </button>
                       </div>
                     )}
                   </div>
@@ -793,7 +1160,7 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
 
         {/* Modal Footer */}
         <div className="pt-4 border-t border-[#532b88] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="text-xs font-mono text-purple-200/80 space-y-0.5">
+          <div className="text-xs font-mono text-purple-200/85 space-y-0.5 tabular-nums">
             <div>
               Selected to remove:{' '}
               <strong className="text-amber-300">
@@ -849,7 +1216,7 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
               type="button"
               onClick={handleFinishAndCut}
               disabled={isLoading || isSubmitting || isScrapping}
-              className="min-h-[44px] px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#140526] text-sm font-bold flex items-center gap-2 transition-colors"
+              className="min-h-[48px] px-5 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#140526] text-sm font-bold flex items-center gap-2 transition-colors"
             >
               {isSubmitting ? (
                 <>

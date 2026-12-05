@@ -272,12 +272,145 @@ export async function syncJobToFirestoreRest(
   }
 }
 
+export const STAGE1_MAX_SIGNATURE_FETCH_LIMIT = 2000;
+
+const cachedUserSignaturesMap = new Map<
+  string,
+  { signatures: ServerAdSignature[]; updatedAtMs: number }
+>();
+
+function getCachedPrioritizedSignatures(
+  ownerId: string,
+  currentShowName: string,
+  currentNetworkName = ''
+): ServerAdSignature[] {
+  const cached = cachedUserSignaturesMap.get(ownerId);
+  if (!cached || cached.signatures.length === 0) return [];
+  return prioritizeAdSignaturesByTier(
+    cached.signatures,
+    currentShowName,
+    currentNetworkName
+  ).ordered;
+}
+
+const GENERIC_SHOW_NAMES_FOR_NETWORK = new Set([
+  '',
+  'general podcasts',
+  'global / network sponsor',
+  'unknown',
+  'unknown show',
+  'unknown podcast',
+]);
+
+export function prioritizeAdSignaturesByTier(
+  signatures: ServerAdSignature[],
+  currentShowName: string,
+  currentNetworkName?: string
+): {
+  ordered: ServerAdSignature[];
+  sameShowCount: number;
+  sameNetworkCount: number;
+  globalCount: number;
+} {
+  const normShow = (currentShowName || '').trim().toLowerCase();
+  const normNetwork = (currentNetworkName || '').trim().toLowerCase();
+
+  // Propagate known networkName across sibling signatures of the same show
+  // so legacy signatures saved before networkName existed still join Tier 2.
+  const showToNetworkMap = new Map<string, string>();
+  if (normShow && !GENERIC_SHOW_NAMES_FOR_NETWORK.has(normShow) && normNetwork) {
+    showToNetworkMap.set(normShow, (currentNetworkName || '').trim());
+  }
+  for (const sig of signatures) {
+    const sigShow = (sig.showName || '').trim().toLowerCase();
+    const sigNet = (sig.networkName || '').trim();
+    if (
+      sigShow &&
+      !GENERIC_SHOW_NAMES_FOR_NETWORK.has(sigShow) &&
+      sigNet &&
+      !showToNetworkMap.has(sigShow)
+    ) {
+      showToNetworkMap.set(sigShow, sigNet);
+    }
+  }
+
+  let sameShowCount = 0;
+  let sameNetworkCount = 0;
+  let globalCount = 0;
+
+  const enriched = signatures.map((sig) => {
+    const sigShow = (sig.showName || '').trim().toLowerCase();
+    const effectiveNet = (
+      sig.networkName ||
+      showToNetworkMap.get(sigShow) ||
+      ''
+    ).trim();
+    const sigNetLower = effectiveNet.toLowerCase();
+
+    let matchTier: 'same-show' | 'same-network' | 'global' = 'global';
+    if (
+      normShow.length > 0 &&
+      !GENERIC_SHOW_NAMES_FOR_NETWORK.has(normShow) &&
+      sigShow === normShow
+    ) {
+      matchTier = 'same-show';
+      sameShowCount++;
+    } else if (normNetwork.length > 0 && sigNetLower === normNetwork) {
+      matchTier = 'same-network';
+      sameNetworkCount++;
+    } else {
+      globalCount++;
+    }
+
+    return {
+      ...sig,
+      ...(effectiveNet ? { networkName: effectiveNet } : {}),
+      matchTier,
+    };
+  });
+
+  const tierRank = (tier?: ServerAdSignature['matchTier']): number => {
+    if (tier === 'same-show') return 3;
+    if (tier === 'same-network') return 2;
+    return 1;
+  };
+
+  enriched.sort((a, b) => {
+    const rankDiff = tierRank(b.matchTier) - tierRank(a.matchTier);
+    if (rankDiff !== 0) return rankDiff;
+    const hitDiff = (b.hitCount || 0) - (a.hitCount || 0);
+    if (hitDiff !== 0) return hitDiff;
+    return a.signatureId.localeCompare(b.signatureId);
+  });
+
+  return {
+    ordered: enriched,
+    sameShowCount,
+    sameNetworkCount,
+    globalCount,
+  };
+}
+
 export async function fetchUserAdSignaturesRest(
   ownerId: string,
   firebaseIdToken: string | undefined,
-  currentShowName: string
+  currentShowName: string,
+  currentNetworkName = ''
 ): Promise<ServerAdSignature[]> {
-  if (!ownerId || !firebaseIdToken) return [];
+  if (!ownerId) return [];
+  if (!firebaseIdToken) {
+    const fallback = getCachedPrioritizedSignatures(
+      ownerId,
+      currentShowName,
+      currentNetworkName
+    );
+    if (fallback.length > 0) {
+      console.warn(
+        `[Stage 1 Firestore] Missing Firebase ID token for ${ownerId}; using ${fallback.length} cached ad signature(s).`
+      );
+    }
+    return fallback;
+  }
   try {
     const { projectId, databaseId } = getFirebaseProjectMeta();
     const runQueryUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${databaseId}/documents/users/${encodeURIComponent(
@@ -300,17 +433,33 @@ export async function fetchUserAdSignaturesRest(
               value: { stringValue: ownerId },
             },
           },
-          limit: 100,
+          limit: STAGE1_MAX_SIGNATURE_FETCH_LIMIT,
         },
       }),
     });
-    if (!res.ok) return [];
+    if (!res.ok) {
+      const fallback = getCachedPrioritizedSignatures(
+        ownerId,
+        currentShowName,
+        currentNetworkName
+      );
+      console.warn(
+        `[Stage 1 Firestore] Signature fetch returned HTTP ${res.status} for ${ownerId}; using ${fallback.length} cached signature(s).`
+      );
+      return fallback;
+    }
     const rows = (await res.json()) as Array<{
       document?: {
         fields?: Record<string, Record<string, unknown>>;
       };
     }>;
-    if (!Array.isArray(rows)) return [];
+    if (!Array.isArray(rows)) {
+      return getCachedPrioritizedSignatures(
+        ownerId,
+        currentShowName,
+        currentNetworkName
+      );
+    }
 
     const getStr = (
       f: Record<string, Record<string, unknown>>,
@@ -331,12 +480,14 @@ export async function fetchUserAdSignaturesRest(
       const fullFp = getStr(f, 'fullFingerprint');
       const dur = getNum(f, 'durationSec');
       const driveLink = getStr(f, 'driveSignatureFileLink');
+      const networkName = getStr(f, 'networkName').trim();
       if (!sigId || !headFp || !fullFp || dur < 0.5) continue;
 
       parsed.push({
         signatureId: sigId,
         ownerId: getStr(f, 'ownerId') || ownerId,
         showName: getStr(f, 'showName') || 'Global / Network Sponsor',
+        ...(networkName ? { networkName } : {}),
         label: getStr(f, 'label') || 'Saved Ad Signature',
         category: getStr(f, 'category') || 'mid-roll-ad',
         durationSec: dur,
@@ -352,24 +503,23 @@ export async function fetchUserAdSignaturesRest(
       });
     }
 
-    const normShow = (currentShowName || '').trim().toLowerCase();
-    parsed.sort((a, b) => {
-      const aSameShow =
-        normShow.length > 0 && a.showName.trim().toLowerCase() === normShow
-          ? 1
-          : 0;
-      const bSameShow =
-        normShow.length > 0 && b.showName.trim().toLowerCase() === normShow
-          ? 1
-          : 0;
-      if (aSameShow !== bSameShow) return bSameShow - aSameShow;
-      return b.hitCount - a.hitCount;
+    cachedUserSignaturesMap.set(ownerId, {
+      signatures: parsed,
+      updatedAtMs: Date.now(),
     });
 
-    return parsed;
+    return prioritizeAdSignaturesByTier(
+      parsed,
+      currentShowName,
+      currentNetworkName
+    ).ordered;
   } catch (e) {
     console.warn('fetchUserAdSignaturesRest warning:', e);
-    return [];
+    return getCachedPrioritizedSignatures(
+      ownerId,
+      currentShowName,
+      currentNetworkName
+    );
   }
 }
 
@@ -399,6 +549,11 @@ export async function incrementAdSignatureHitCountRest(
       sourceType: { stringValue: sig.sourceType },
       createdAt: sig.createdAtRaw,
     };
+    if (sig.networkName && sig.networkName.trim()) {
+      fields.networkName = {
+        stringValue: sig.networkName.trim().slice(0, 150),
+      };
+    }
     if (sig.driveSignatureFileLink) {
       fields.driveSignatureFileLink = {
         stringValue: sig.driveSignatureFileLink.slice(0, 1024),
@@ -443,6 +598,7 @@ export async function saveOrDeduplicateAdSignatureRest(
   firebaseIdToken: string | undefined,
   params: {
     showName: string;
+    networkName?: string;
     label: string;
     category: string;
     durationSec: number;
@@ -516,10 +672,22 @@ export async function saveOrDeduplicateAdSignatureRest(
             params.fullFingerprint
         ).slice(0, 2048);
 
+        const existingNetwork = String(
+          existingDoc.fields.networkName?.stringValue || ''
+        ).trim();
+        const effectiveNetwork = (
+          params.networkName ||
+          existingNetwork ||
+          ''
+        )
+          .trim()
+          .slice(0, 150);
+
         await incrementAdSignatureHitCountRest(ownerId, firebaseIdToken, {
           signatureId,
           ownerId,
           showName: (params.showName || 'Global / Network Sponsor').slice(0, 300),
+          ...(effectiveNetwork ? { networkName: effectiveNetwork } : {}),
           label: (params.label || 'Confirmed Ad Segment').slice(0, 300),
           category: existingCategory,
           durationSec: existingDurationSec,
@@ -580,6 +748,11 @@ export async function saveOrDeduplicateAdSignatureRest(
       sourceType: { stringValue: effectiveSourceType },
     };
 
+    const cleanNetwork = (params.networkName || '').trim().slice(0, 150);
+    if (cleanNetwork) {
+      fields.networkName = { stringValue: cleanNetwork };
+    }
+
     if (params.driveSignatureFileLink) {
       fields.driveSignatureFileLink = {
         stringValue: params.driveSignatureFileLink.slice(0, 1024),
@@ -621,9 +794,75 @@ export async function saveOrDeduplicateAdSignatureRest(
         ],
       }),
     });
+    if (commitRes.ok) {
+      const existingCache = cachedUserSignaturesMap.get(ownerId);
+      if (existingCache) {
+        const filtered = existingCache.signatures.filter(
+          (s) => s.signatureId !== signatureId
+        );
+        filtered.push({
+          signatureId,
+          ownerId,
+          showName: (params.showName || 'Global / Network Sponsor').slice(0, 300),
+          ...(cleanNetwork ? { networkName: cleanNetwork } : {}),
+          label: (params.label || 'Confirmed Ad Segment').slice(0, 300),
+          category: validCat,
+          durationSec: clampedDur,
+          fingerprintHash: params.fingerprintHash.slice(0, 128),
+          headFingerprint: params.headFingerprint.slice(0, 1024),
+          tailFingerprint: params.tailFingerprint.slice(0, 1024),
+          fullFingerprint: params.fullFingerprint.slice(0, 2048),
+          hitCount: 0,
+          sourceType: effectiveSourceType,
+          ...(params.driveSignatureFileLink
+            ? { driveSignatureFileLink: params.driveSignatureFileLink.slice(0, 1024) }
+            : {}),
+        });
+        cachedUserSignaturesMap.set(ownerId, {
+          signatures: filtered,
+          updatedAtMs: Date.now(),
+        });
+      }
+    }
     return commitRes.ok;
   } catch (e) {
     console.warn('saveOrDeduplicateAdSignatureRest warning:', e);
     return false;
   }
 }
+
+export async function deleteAdSignatureRest(
+  ownerId: string,
+  firebaseIdToken: string | undefined,
+  signatureId: string
+): Promise<boolean> {
+  if (!ownerId || !firebaseIdToken || !signatureId) return false;
+  try {
+    const cleanId = signatureId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+    if (!cleanId) return false;
+    const { projectId, databaseId } = getFirebaseProjectMeta();
+    const docUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/${databaseId}/documents/users/${encodeURIComponent(
+      ownerId
+    )}/ad_signatures/${encodeURIComponent(cleanId)}`;
+    const res = await fetch(docUrl, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${firebaseIdToken}` },
+    });
+    if (res.ok) {
+      const existingCache = cachedUserSignaturesMap.get(ownerId);
+      if (existingCache) {
+        cachedUserSignaturesMap.set(ownerId, {
+          signatures: existingCache.signatures.filter(
+            (s) => s.signatureId !== cleanId
+          ),
+          updatedAtMs: Date.now(),
+        });
+      }
+    }
+    return res.ok;
+  } catch (e) {
+    console.warn('deleteAdSignatureRest warning:', e);
+    return false;
+  }
+}
+

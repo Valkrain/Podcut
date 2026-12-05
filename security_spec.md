@@ -16,7 +16,7 @@
 ### `/users/{uid}/ad_signatures/{signatureId}`
 - **Read (`get`, `list`)**: Allowed only for authenticated users where `request.auth.uid == uid` and `resource.data.ownerId == request.auth.uid`.
 - **Create (`create`)**: Allowed only when `request.auth.uid == uid`, `isValidId(uid)`, `isValidId(signatureId)`, `isValidAdSignature(incoming(), uid)`, `incoming().signatureId == signatureId`, and `createdAt == request.time`, `updatedAt == request.time`, `lastMatchedAt == request.time`.
-- **Update (`update`)**: Allowed only when `request.auth.uid == uid`, `existing().ownerId == request.auth.uid`, immutable identity/fingerprint fields (`signatureId`, `ownerId`, `fingerprintHash`, `createdAt`) are unchanged, `updatedAt == request.time`, and `affectedKeys().hasOnly(['hitCount', 'lastMatchedAt', 'label', 'showName', 'updatedAt'])`.
+- **Update (`update`)**: Allowed only when `request.auth.uid == uid`, `existing().ownerId == request.auth.uid`, immutable identity/fingerprint fields (`signatureId`, `ownerId`, `fingerprintHash`, `createdAt`) are unchanged, `updatedAt == request.time`, and `affectedKeys().hasOnly(['hitCount', 'lastMatchedAt', 'label', 'showName', 'networkName', 'driveSignatureFileLink', 'updatedAt'])`.
 - **Delete (`delete`)**: Allowed only when `request.auth.uid == uid` and `existing().ownerId == request.auth.uid` (for removing false positives in the Saved Ad Signatures UI).
 
 ### `/users/{uid}/rss_feeds/{feedId}`

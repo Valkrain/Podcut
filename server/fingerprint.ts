@@ -160,15 +160,15 @@ export function buildEpisodeSpectralFrames(
   return { frames, numFrames, hopSec: FP_HOP_SEC };
 }
 
-function sampleSpectralWindowBandMajor(
+function sampleSpectralWindowBandMajorInto(
   frames: Float32Array,
   numFrames: number,
   hopSec: number,
   winStart: number,
   winEnd: number,
-  targetFrames: number
+  targetFrames: number,
+  out: Float32Array
 ): Float32Array {
-  const out = new Float32Array(FP_BANDS * targetFrames);
   const spanSec = Math.max(0.1, winEnd - winStart);
   for (let i = 0; i < targetFrames; i++) {
     const tSec = winStart + ((i + 0.5) / targetFrames) * spanSec;
@@ -184,6 +184,25 @@ function sampleSpectralWindowBandMajor(
     }
   }
   return out;
+}
+
+function sampleSpectralWindowBandMajor(
+  frames: Float32Array,
+  numFrames: number,
+  hopSec: number,
+  winStart: number,
+  winEnd: number,
+  targetFrames: number
+): Float32Array {
+  return sampleSpectralWindowBandMajorInto(
+    frames,
+    numFrames,
+    hopSec,
+    winStart,
+    winEnd,
+    targetFrames,
+    new Float32Array(FP_BANDS * targetFrames)
+  );
 }
 
 function encodeV2BandMajorHex(
@@ -226,28 +245,92 @@ function decodeV2BandMajorHex(
   return { values, targetFrames };
 }
 
+interface V2SpectralMatchStats {
+  meanR: number;
+  minBandR: number;
+  secondMinBandR: number;
+  top3MeanR: number;
+  voiceCoreMeanR: number;
+}
+
+function compareV2BandMajorSubslice(
+  vecA: Float32Array,
+  strideA: number,
+  offsetFramesA: number,
+  vecB: Float32Array,
+  strideB: number,
+  offsetFramesB: number,
+  sliceFrames: number,
+  minStd = 0.065
+): V2SpectralMatchStats {
+  const r0 = computeStrictPearsonCorrelation(
+    vecA,
+    vecB,
+    offsetFramesA,
+    offsetFramesB,
+    sliceFrames,
+    minStd
+  );
+  const r1 = computeStrictPearsonCorrelation(
+    vecA,
+    vecB,
+    strideA + offsetFramesA,
+    strideB + offsetFramesB,
+    sliceFrames,
+    minStd
+  );
+  const r2 = computeStrictPearsonCorrelation(
+    vecA,
+    vecB,
+    strideA * 2 + offsetFramesA,
+    strideB * 2 + offsetFramesB,
+    sliceFrames,
+    minStd
+  );
+  const r3 = computeStrictPearsonCorrelation(
+    vecA,
+    vecB,
+    strideA * 3 + offsetFramesA,
+    strideB * 3 + offsetFramesB,
+    sliceFrames,
+    minStd
+  );
+
+  let s0 = r0;
+  let s1 = r1;
+  let s2 = r2;
+  let s3 = r3;
+  if (s0 > s1) { const tmp = s0; s0 = s1; s1 = tmp; }
+  if (s2 > s3) { const tmp = s2; s2 = s3; s3 = tmp; }
+  if (s0 > s2) { const tmp = s0; s0 = s2; s2 = tmp; }
+  if (s1 > s3) { const tmp = s1; s1 = s3; s3 = tmp; }
+  if (s1 > s2) { const tmp = s1; s1 = s2; s2 = tmp; }
+
+  return {
+    meanR: (r0 + r1 + r2 + r3) / 4,
+    minBandR: s0,
+    secondMinBandR: s1,
+    top3MeanR: (s1 + s2 + s3) / 3,
+    voiceCoreMeanR: (r1 + r2) / 2,
+  };
+}
+
 function compareV2BandMajorVectors(
   vecA: Float32Array,
   vecB: Float32Array,
   targetFrames: number,
-  minStd = 0.08
-): { meanR: number; minBandR: number } {
-  let sumR = 0;
-  let minBandR = 1;
-  for (let b = 0; b < FP_BANDS; b++) {
-    const off = b * targetFrames;
-    const r = computeStrictPearsonCorrelation(
-      vecA,
-      vecB,
-      off,
-      off,
-      targetFrames,
-      minStd
-    );
-    sumR += r;
-    if (r < minBandR) minBandR = r;
-  }
-  return { meanR: sumR / FP_BANDS, minBandR };
+  minStd = 0.065
+): V2SpectralMatchStats {
+  return compareV2BandMajorSubslice(
+    vecA,
+    targetFrames,
+    0,
+    vecB,
+    targetFrames,
+    0,
+    targetFrames,
+    minStd
+  );
 }
 
 function extractLegacyV1AcousticFingerprint(
@@ -391,19 +474,26 @@ export function extractServerPcmAcousticFingerprint(
 
 /**
  * Stage 1 Matcher: Coarse-to-fine 4-band spectral Pearson matcher for v2 signatures
- * plus strict split-half Pearson validation for legacy v1 signatures, with hard
- * per-signature and episode-coverage false-positive guardrails.
+ * with adaptive end-boundary / DAI splice alignment and outlier-band tolerance,
+ * plus strict split-half Pearson validation for legacy v1 signatures.
  */
 export function scanEpisodeAgainstSavedSignatures(
   pcmWavBuf: Buffer,
   sampleRate: number,
   totalDurationSec: number,
-  signatures: ServerAdSignature[]
+  signatures: ServerAdSignature[],
+  onProgress?: (info: {
+    checked: number;
+    total: number;
+    matchedCount: number;
+  }) => void
 ): Array<{
   signature: ServerAdSignature;
   startTime: number;
   endTime: number;
   confidence: number;
+  seamHeadTrimSec?: number;
+  seamTailTrimSec?: number;
 }> {
   if (signatures.length === 0 || totalDurationSec < 4) return [];
 
@@ -421,16 +511,29 @@ export function scanEpisodeAgainstSavedSignatures(
     startTime: number;
     endTime: number;
     confidence: number;
+    seamHeadTrimSec?: number;
+    seamTailTrimSec?: number;
   }> = [];
 
+  const totalSigs = signatures.length;
+  let checkedCount = 0;
+  let lastReportedChecked = 0;
+  let lastReportedMatched = 0;
+
   for (const sig of signatures) {
-    const sigDur = Math.max(1.0, Math.min(totalDurationSec, sig.durationSec));
-    if (sigDur < 4.0 || sigDur > totalDurationSec) continue;
+    checkedCount++;
+    try {
+      const sigDur = Math.max(1.0, Math.min(totalDurationSec, sig.durationSec));
+      if (sigDur < 4.0 || sigDur > totalDurationSec) {
+        continue;
+      }
 
     const candidateHits: Array<{
       startTime: number;
       endTime: number;
       confidence: number;
+      seamHeadTrimSec?: number;
+      seamTailTrimSec?: number;
     }> = [];
 
     const isV2 =
@@ -444,19 +547,105 @@ export function scanEpisodeAgainstSavedSignatures(
       const sigFull = decodeV2BandMajorHex(sig.fullFingerprint);
       if (!sigHead || !sigTail || !sigFull) continue;
 
+      const candHeadBuf = new Float32Array(FP_BANDS * sigHead.targetFrames);
+      const candTailBuf = new Float32Array(FP_BANDS * sigTail.targetFrames);
+      const candFullBuf = new Float32Array(FP_BANDS * sigFull.targetFrames);
+
       const headDur = Math.min(sigDur, 4.0);
       const tailDur = Math.min(sigDur, 4.0);
-      const maxStart = Math.max(0, totalDurationSec - sigDur);
+      const durSlack = Math.min(2.5, Math.max(1.2, sigDur * 0.06));
+      const maxStart = Math.max(0, totalDurationSec - Math.max(3.5, sigDur - durSlack));
+
+      // For full sponsor ads (sigDur >= 10s), allow inner-head & inner-tail subslice
+      // matching that ignores the outer 0.8s (8 frames of 40) where back-to-back ad
+      // splices, transition chimes, or crossfade tails occur.
+      const allowSeamMargin =
+        sigDur >= 10.0 &&
+        sigHead.targetFrames >= 32 &&
+        sigTail.targetFrames >= 32 &&
+        sigFull.targetFrames >= 64;
+      const headMarginFrames = allowSeamMargin
+        ? Math.min(8, Math.floor(sigHead.targetFrames * 0.2))
+        : 0;
+      const headInnerFrames = sigHead.targetFrames - headMarginFrames;
+      const headMarginSec =
+        headDur * (headMarginFrames / Math.max(1, sigHead.targetFrames));
+
+      const tailMarginFrames = allowSeamMargin
+        ? Math.min(8, Math.floor(sigTail.targetFrames * 0.2))
+        : 0;
+      const tailInnerFrames = sigTail.targetFrames - tailMarginFrames;
+      const tailMarginSec =
+        tailDur * (tailMarginFrames / Math.max(1, sigTail.targetFrames));
+
+      const evalHeadCandidate = (
+        tPos: number
+      ): {
+        score: number;
+        stats: V2SpectralMatchStats;
+        usedInnerSeam: boolean;
+      } => {
+        sampleSpectralWindowBandMajorInto(
+          spectral.frames,
+          spectral.numFrames,
+          spectral.hopSec,
+          tPos,
+          tPos + headDur,
+          sigHead.targetFrames,
+          candHeadBuf
+        );
+        const fullH = compareV2BandMajorVectors(
+          sigHead.values,
+          candHeadBuf,
+          sigHead.targetFrames,
+          0.065
+        );
+        const fullScore = Math.max(fullH.meanR, fullH.top3MeanR * 0.96);
+
+        if (!allowSeamMargin || headMarginFrames <= 0) {
+          return { score: fullScore, stats: fullH, usedInnerSeam: false };
+        }
+
+        const innerH = compareV2BandMajorSubslice(
+          sigHead.values,
+          sigHead.targetFrames,
+          headMarginFrames,
+          candHeadBuf,
+          sigHead.targetFrames,
+          headMarginFrames,
+          headInnerFrames,
+          0.065
+        );
+        const innerScore = Math.max(innerH.meanR, innerH.top3MeanR * 0.96);
+        // Only prefer inner-head seam match when it meaningfully outperforms the outer edge
+        if (innerScore > fullScore + 0.04 && innerScore >= 0.56) {
+          return {
+            score: innerScore * 0.985,
+            stats: innerH,
+            usedInnerSeam: true,
+          };
+        }
+        return { score: fullScore, stats: fullH, usedInnerSeam: false };
+      };
 
       const coarsePeaks: number[] = [];
-      for (let t = 0; t <= maxStart + 0.05; t += 0.3) {
-        const candHead = sampleSpectralWindowBandMajor(
-          spectral.frames, spectral.numFrames, spectral.hopSec, t, t + headDur, sigHead.targetFrames
-        );
-        const { meanR: headR, minBandR: headMinR } = compareV2BandMajorVectors(
-          sigHead.values, candHead, sigHead.targetFrames, 0.08
-        );
-        if (headR >= 0.5 && headMinR >= 0.3) {
+      for (let t = 0; t <= maxStart + 0.05; t += 0.25) {
+        if (
+          sigDur > 1.5 &&
+          matched.some(
+            (m) => t + 0.5 >= m.startTime && t + sigDur - 0.5 <= m.endTime
+          )
+        ) {
+          continue;
+        }
+        const hEval = evalHeadCandidate(t);
+        const hStats = hEval.stats;
+        const coarseOk =
+          (hStats.meanR >= 0.48 && hStats.minBandR >= 0.18) ||
+          (hStats.top3MeanR >= 0.55 &&
+            hStats.secondMinBandR >= 0.34 &&
+            hStats.voiceCoreMeanR >= 0.50);
+        if (coarseOk) {
           if (coarsePeaks.length === 0 || t - coarsePeaks[coarsePeaks.length - 1] > 1.2) {
             coarsePeaks.push(t);
           }
@@ -465,50 +654,323 @@ export function scanEpisodeAgainstSavedSignatures(
 
       for (const peakT of coarsePeaks) {
         let bestT = peakT;
-        let bestHeadR = -1;
-        const fineStart = Math.max(0, peakT - 0.5);
-        const fineEnd = Math.min(maxStart, peakT + 0.5);
+        let bestHeadScore = -1;
+        let bestHeadStats: V2SpectralMatchStats | null = null;
+        let bestHeadUsedInnerSeam = false;
+        const fineStart = Math.max(0, peakT - 0.6);
+        const fineEnd = Math.min(maxStart, peakT + 0.6);
         for (let ft = fineStart; ft <= fineEnd + 0.001; ft += 0.1) {
-          const candHead = sampleSpectralWindowBandMajor(
-            spectral.frames, spectral.numFrames, spectral.hopSec, ft, ft + headDur, sigHead.targetFrames
-          );
-          const { meanR } = compareV2BandMajorVectors(
-            sigHead.values, candHead, sigHead.targetFrames, 0.08
-          );
-          if (meanR > bestHeadR) {
-            bestHeadR = meanR;
+          const hEval = evalHeadCandidate(ft);
+          if (hEval.score > bestHeadScore) {
+            bestHeadScore = hEval.score;
+            bestHeadStats = hEval.stats;
+            bestHeadUsedInnerSeam = hEval.usedInnerSeam;
             bestT = ft;
           }
         }
 
-        if (bestHeadR < 0.68) continue;
+        if (
+          !bestHeadStats ||
+          bestHeadScore < 0.56 ||
+          bestHeadStats.voiceCoreMeanR < 0.52 ||
+          bestHeadStats.secondMinBandR < 0.25
+        ) {
+          continue;
+        }
 
-        const winStart = Number(bestT.toFixed(1));
-        const winEnd = Number(Math.min(totalDurationSec, bestT + sigDur).toFixed(1));
+        let winStart = Number(bestT.toFixed(1));
+        const nominalEnd = Math.min(totalDurationSec, bestT + sigDur);
+        const endSearchMin = Math.max(
+          winStart + Math.max(3.5, sigDur * 0.78),
+          nominalEnd - durSlack
+        );
+        const endSearchMax = Math.min(totalDurationSec, nominalEnd + durSlack);
 
-        const candTail = sampleSpectralWindowBandMajor(
-          spectral.frames, spectral.numFrames, spectral.hopSec,
-          Math.max(winStart, winEnd - tailDur), winEnd, sigTail.targetFrames
-        );
-        const { meanR: tailR, minBandR: tailMinR } = compareV2BandMajorVectors(
-          sigTail.values, candTail, sigTail.targetFrames, 0.08
-        );
-        if (tailR < 0.65 || tailMinR < 0.42) continue;
+        let bestWinEnd = Number(nominalEnd.toFixed(1));
+        let bestTailScore = -1;
+        let bestTailBiasedScore = -1;
+        let bestTailStats: V2SpectralMatchStats | null = null;
+        let bestTailUsedInnerSeam = false;
 
-        const candFull = sampleSpectralWindowBandMajor(
-          spectral.frames, spectral.numFrames, spectral.hopSec, winStart, winEnd, sigFull.targetFrames
-        );
-        const { meanR: fullR, minBandR: fullMinR } = compareV2BandMajorVectors(
-          sigFull.values, candFull, sigFull.targetFrames, 0.08
-        );
-        if (fullR < 0.75 || fullMinR < 0.58) continue;
+        const evalTailAtEnd = (
+          candEnd: number
+        ): {
+          tScore: number;
+          biasedScore: number;
+          tStats: V2SpectralMatchStats;
+          endSec: number;
+          usedInnerSeam: boolean;
+        } | null => {
+          const tStart = Math.max(winStart, candEnd - tailDur);
+          if (candEnd - tStart < 1.5) return null;
+          sampleSpectralWindowBandMajorInto(
+            spectral.frames,
+            spectral.numFrames,
+            spectral.hopSec,
+            tStart,
+            candEnd,
+            sigTail.targetFrames,
+            candTailBuf
+          );
+          const fullT = compareV2BandMajorVectors(
+            sigTail.values,
+            candTailBuf,
+            sigTail.targetFrames,
+            0.065
+          );
+          let tScore = Math.max(fullT.meanR, fullT.top3MeanR * 0.96);
+          let tStats = fullT;
+          let usedInnerSeam = false;
 
-        const combinedConf = bestHeadR * 0.25 + tailR * 0.2 + fullR * 0.55;
+          if (allowSeamMargin && tailMarginFrames > 0) {
+            const innerT = compareV2BandMajorSubslice(
+              sigTail.values,
+              sigTail.targetFrames,
+              0,
+              candTailBuf,
+              sigTail.targetFrames,
+              0,
+              tailInnerFrames,
+              0.065
+            );
+            const innerScore = Math.max(innerT.meanR, innerT.top3MeanR * 0.96);
+            if (innerScore > tScore + 0.04 && innerScore >= 0.60) {
+              tScore = innerScore * 0.985;
+              tStats = innerT;
+              usedInnerSeam = true;
+            }
+          }
+
+          const nominalBias = Math.abs(candEnd - nominalEnd) < 0.15 ? 0.005 : 0;
+          return {
+            tScore,
+            biasedScore: tScore + nominalBias,
+            tStats,
+            endSec: Number(candEnd.toFixed(1)),
+            usedInnerSeam,
+          };
+        };
+
+        for (let ce = endSearchMin; ce <= endSearchMax + 0.001; ce += 0.2) {
+          const res = evalTailAtEnd(ce);
+          if (res && res.biasedScore > bestTailBiasedScore) {
+            bestTailBiasedScore = res.biasedScore;
+            bestTailScore = res.tScore;
+            bestTailStats = res.tStats;
+            bestWinEnd = res.endSec;
+            bestTailUsedInnerSeam = res.usedInnerSeam;
+          }
+        }
+        const tailRefineMin = Math.max(endSearchMin, bestWinEnd - 0.3);
+        const tailRefineMax = Math.min(endSearchMax, bestWinEnd + 0.3);
+        for (let ce = tailRefineMin; ce <= tailRefineMax + 0.001; ce += 0.1) {
+          const res = evalTailAtEnd(ce);
+          if (res && res.biasedScore > bestTailBiasedScore) {
+            bestTailBiasedScore = res.biasedScore;
+            bestTailScore = res.tScore;
+            bestTailStats = res.tStats;
+            bestWinEnd = res.endSec;
+            bestTailUsedInnerSeam = res.usedInnerSeam;
+          }
+        }
+
+        if (
+          !bestTailStats ||
+          bestTailScore < 0.60 ||
+          bestTailStats.voiceCoreMeanR < 0.64 ||
+          bestTailStats.secondMinBandR < 0.20
+        ) {
+          continue;
+        }
+
+        let winEnd = Math.min(totalDurationSec, bestWinEnd);
+        if (winEnd - winStart < 3.5) continue;
+
+        sampleSpectralWindowBandMajorInto(
+          spectral.frames,
+          spectral.numFrames,
+          spectral.hopSec,
+          winStart,
+          winEnd,
+          sigFull.targetFrames,
+          candFullBuf
+        );
+        const fullStats = compareV2BandMajorVectors(
+          sigFull.values,
+          candFullBuf,
+          sigFull.targetFrames,
+          0.065
+        );
+        let effectiveFullScore = Math.max(
+          fullStats.meanR,
+          fullStats.top3MeanR * 0.97
+        );
+        let fullPassed =
+          effectiveFullScore >= 0.75 &&
+          fullStats.secondMinBandR >= 0.56 &&
+          fullStats.voiceCoreMeanR >= 0.72;
+
+        // Back-to-back seam inner-core fallback: for ads >= 10s, compare the interior ~86%
+        // of sigFull (skipping outer ~6 frames = ~1.0s on each edge) and test small ±0.6s
+        // alignment nudges so a seam chime/crossfade at the start or end never breaks full-body correlation.
+        if (!fullPassed && allowSeamMargin) {
+          const edgeSkipFrames = Math.min(
+            7,
+            Math.max(4, Math.round((1.0 / sigDur) * sigFull.targetFrames))
+          );
+          const coreFrames = sigFull.targetFrames - edgeSkipFrames * 2;
+          if (coreFrames >= 48) {
+            const startNudges = [0, -0.2, 0.2, -0.4, 0.4, -0.6, 0.6];
+            const endNudges = [0, -0.2, 0.2, -0.4, 0.4];
+            let bestCoreScore = effectiveFullScore;
+            let bestCorePassed = false;
+            let bestNudgedStart = winStart;
+            let bestNudgedEnd = winEnd;
+
+            for (const ds of startNudges) {
+              const candS = Math.max(0, winStart + ds);
+              for (const de of endNudges) {
+                const candE = Math.min(totalDurationSec, winEnd + de);
+                if (candE - candS < Math.max(6.0, sigDur * 0.82)) continue;
+                sampleSpectralWindowBandMajorInto(
+                  spectral.frames,
+                  spectral.numFrames,
+                  spectral.hopSec,
+                  candS,
+                  candE,
+                  sigFull.targetFrames,
+                  candFullBuf
+                );
+                const coreStats = compareV2BandMajorSubslice(
+                  sigFull.values,
+                  sigFull.targetFrames,
+                  edgeSkipFrames,
+                  candFullBuf,
+                  sigFull.targetFrames,
+                  edgeSkipFrames,
+                  coreFrames,
+                  0.065
+                );
+                const coreScore = Math.max(
+                  coreStats.meanR,
+                  coreStats.top3MeanR * 0.97
+                );
+                if (
+                  coreScore >= 0.75 &&
+                  coreStats.secondMinBandR >= 0.54 &&
+                  coreStats.voiceCoreMeanR >= 0.72 &&
+                  coreScore > bestCoreScore
+                ) {
+                  bestCoreScore = coreScore;
+                  bestCorePassed = true;
+                  bestNudgedStart = Number(candS.toFixed(1));
+                  bestNudgedEnd = Number(candE.toFixed(1));
+                }
+              }
+            }
+
+            if (bestCorePassed) {
+              effectiveFullScore = bestCoreScore;
+              fullPassed = true;
+              winStart = bestNudgedStart;
+              winEnd = bestNudgedEnd;
+            }
+          }
+        }
+
+        // Anchored split-half fallback: handles DAI mid-ad pauses/splices where head+tail align at 1.0x speed
+        // while a 0.5-2.0s pause/edit in the middle de-correlates linear full-clip stretching.
+        if (!fullPassed && sigDur >= 10.0 && sigFull.targetFrames >= 48) {
+          const halfFrames = Math.max(
+            24,
+            Math.floor(sigFull.targetFrames * 0.44)
+          );
+          const halfDur = sigDur * (halfFrames / sigFull.targetFrames);
+          const innerSkip = allowSeamMargin ? 4 : 0;
+          const cmpFrames = halfFrames - innerSkip;
+          if (winEnd - winStart >= halfDur + 1.5 && cmpFrames >= 18) {
+            const halfABuf = new Float32Array(FP_BANDS * halfFrames);
+            const halfBBuf = new Float32Array(FP_BANDS * halfFrames);
+            sampleSpectralWindowBandMajorInto(
+              spectral.frames,
+              spectral.numFrames,
+              spectral.hopSec,
+              winStart,
+              winStart + halfDur,
+              halfFrames,
+              halfABuf
+            );
+            sampleSpectralWindowBandMajorInto(
+              spectral.frames,
+              spectral.numFrames,
+              spectral.hopSec,
+              winEnd - halfDur,
+              winEnd,
+              halfFrames,
+              halfBBuf
+            );
+            const halfAStats = compareV2BandMajorSubslice(
+              sigFull.values,
+              sigFull.targetFrames,
+              innerSkip,
+              halfABuf,
+              halfFrames,
+              innerSkip,
+              cmpFrames,
+              0.065
+            );
+            const halfBStats = compareV2BandMajorSubslice(
+              sigFull.values,
+              sigFull.targetFrames,
+              sigFull.targetFrames - halfFrames,
+              halfBBuf,
+              halfFrames,
+              0,
+              cmpFrames,
+              0.065
+            );
+            const halfAScore = Math.max(
+              halfAStats.meanR,
+              halfAStats.top3MeanR * 0.96
+            );
+            const halfBScore = Math.max(
+              halfBStats.meanR,
+              halfBStats.top3MeanR * 0.96
+            );
+            if (
+              halfAScore >= 0.72 &&
+              halfAStats.secondMinBandR >= 0.48 &&
+              halfAStats.voiceCoreMeanR >= 0.68 &&
+              halfBScore >= 0.72 &&
+              halfBStats.secondMinBandR >= 0.48 &&
+              halfBStats.voiceCoreMeanR >= 0.68
+            ) {
+              effectiveFullScore = Math.max(
+                effectiveFullScore,
+                (halfAScore + halfBScore) / 2
+              );
+              fullPassed = true;
+            }
+          }
+        }
+
+        if (!fullPassed) {
+          continue;
+        }
+
+        const combinedConf =
+          bestHeadScore * 0.22 + bestTailScore * 0.22 + effectiveFullScore * 0.56;
         if (combinedConf >= 0.76) {
           candidateHits.push({
             startTime: winStart,
             endTime: winEnd,
             confidence: Number(Math.min(0.999, combinedConf).toFixed(3)),
+            seamHeadTrimSec: bestHeadUsedInnerSeam
+              ? Number(headMarginSec.toFixed(2))
+              : 0,
+            seamTailTrimSec: bestTailUsedInnerSeam
+              ? Number(tailMarginSec.toFixed(2))
+              : 0,
           });
         }
       }
@@ -535,6 +997,14 @@ export function scanEpisodeAgainstSavedSignatures(
       const maxStart = Math.max(0, totalDurationSec - sigDur);
       const coarsePeaks: number[] = [];
       for (let t = 0; t <= maxStart + 0.1; t += 0.5) {
+        if (
+          sigDur > 1.5 &&
+          matched.some(
+            (m) => t + 0.5 >= m.startTime && t + sigDur - 0.5 <= m.endTime
+          )
+        ) {
+          continue;
+        }
         const cand = extractLegacyV1AcousticFingerprint(
           pcmWavBuf, sampleRate, t, Math.min(totalDurationSec, t + sigDur)
         );
@@ -583,6 +1053,8 @@ export function scanEpisodeAgainstSavedSignatures(
       startTime: number;
       endTime: number;
       confidence: number;
+      seamHeadTrimSec?: number;
+      seamTailTrimSec?: number;
     }> = [];
     for (const hit of candidateHits) {
       const overlapsSelf = nonOverlappingForSig.some(
@@ -620,8 +1092,27 @@ export function scanEpisodeAgainstSavedSignatures(
         startTime: hit.startTime,
         endTime: hit.endTime,
         confidence: hit.confidence,
+        seamHeadTrimSec: hit.seamHeadTrimSec,
+        seamTailTrimSec: hit.seamTailTrimSec,
       });
       acceptedForSig++;
+    }
+
+    } finally {
+      if (
+        onProgress &&
+        (checkedCount === totalSigs ||
+          checkedCount - lastReportedChecked >= 20 ||
+          matched.length !== lastReportedMatched)
+      ) {
+        lastReportedChecked = checkedCount;
+        lastReportedMatched = matched.length;
+        onProgress({
+          checked: checkedCount,
+          total: totalSigs,
+          matchedCount: matched.length,
+        });
+      }
     }
   }
 

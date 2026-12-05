@@ -22,9 +22,10 @@ import {
 import {
   auth,
   deleteCustomRssFeedFromFirestore,
-  getAccessToken,
+  getCachedAccessToken,
   googleSignIn,
   saveCustomRssFeedToFirestore,
+  subscribeToAccessToken,
   subscribeToUserCustomRssFeeds,
 } from '../utils/googleAuth';
 import {
@@ -42,7 +43,9 @@ export const RssFeedsPanel: React.FC<RssFeedsPanelProps> = ({
   outputFolderName,
 }) => {
   const [user, setUser] = useState<User | null>(auth.currentUser);
-  const [accessToken, setAccessToken] = useState<string | null>(null);
+  const [accessToken, setAccessToken] = useState<string | null>(() =>
+    getCachedAccessToken()
+  );
   const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
   const [feeds, setFeeds] = useState<CustomRssFeed[]>([]);
   const [folders, setFolders] = useState<DriveFolderInfo[]>([]);
@@ -65,16 +68,17 @@ export const RssFeedsPanel: React.FC<RssFeedsPanelProps> = ({
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (u) => {
+    const unsubAuth = onAuthStateChanged(auth, (u) => {
       setUser(u);
-      if (u) {
-        const tok = await getAccessToken();
-        setAccessToken(tok);
-      } else {
-        setAccessToken(null);
-      }
+      setAccessToken(u ? getCachedAccessToken() : null);
     });
-    return () => unsub();
+    const unsubToken = subscribeToAccessToken((tok) => {
+      setAccessToken(tok);
+    });
+    return () => {
+      unsubAuth();
+      unsubToken();
+    };
   }, []);
 
   useEffect(() => {
@@ -121,19 +125,29 @@ export const RssFeedsPanel: React.FC<RssFeedsPanelProps> = ({
   }, [accessToken, folders.length, loadDriveFolders]);
 
   const ensureDriveToken = async (): Promise<string | null> => {
-    let tok = accessToken || (await getAccessToken());
-    if (!tok) {
-      setIsLoggingIn(true);
-      try {
-        const res = await googleSignIn();
-        tok = res?.accessToken || null;
-        setAccessToken(tok);
-        if (tok) void loadDriveFolders(tok);
-      } finally {
-        setIsLoggingIn(false);
+    const existingTok = accessToken || getCachedAccessToken();
+    if (existingTok) {
+      if (!accessToken) {
+        setAccessToken(existingTok);
       }
+      return existingTok;
     }
-    return tok;
+    setIsLoggingIn(true);
+    setErrorBanner(null);
+    try {
+      const res = await googleSignIn();
+      const tok = res?.accessToken || null;
+      setAccessToken(tok);
+      if (tok) void loadDriveFolders(tok);
+      return tok;
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Google Sign-In was cancelled.'
+      );
+      return null;
+    } finally {
+      setIsLoggingIn(false);
+    }
   };
 
   const handleOpenCreateModal = async () => {

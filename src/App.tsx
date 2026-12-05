@@ -11,7 +11,7 @@ import {
 import { AdSignatureLibraryPanel } from './components/AdSignatureLibraryPanel';
 import { DriveBatchPanel } from './components/DriveBatchPanel';
 import { RssFeedsPanel } from './components/RssFeedsPanel';
-import { ActiveTab } from './types/podcast';
+import { ActiveTab, AiModelMode } from './types/podcast';
 import { auth, googleSignIn, logout } from './utils/googleAuth';
 
 const NAV_TABS: Array<{
@@ -47,6 +47,7 @@ export default function App() {
   );
   const [user, setUser] = useState<User | null>(auth.currentUser);
   const [isAuthBusy, setIsAuthBusy] = useState<boolean>(false);
+  const [authError, setAuthError] = useState<string | null>(null);
 
   const [textScale, setTextScale] = useState<'normal' | 'lg' | 'xl'>(() => {
     if (typeof window === 'undefined') return 'lg';
@@ -56,6 +57,21 @@ export default function App() {
     }
     return 'lg';
   });
+
+  const [aiModelMode, setAiModelMode] = useState<AiModelMode>(() => {
+    if (typeof window === 'undefined') return 'balanced';
+    const saved = window.localStorage.getItem('podcut_ai_model_mode');
+    if (saved === 'flash-lite' || saved === 'groq') return saved;
+    return 'balanced';
+  });
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('podcut_ai_model_mode', aiModelMode);
+    } catch {
+      // ignore storage errors
+    }
+  }, [aiModelMode]);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (u) => {
@@ -87,10 +103,15 @@ export default function App() {
 
   const handleSignIn = async () => {
     setIsAuthBusy(true);
+    setAuthError(null);
     try {
       await googleSignIn();
-    } catch {
-      // user cancelled or popup blocked
+    } catch (err: unknown) {
+      setAuthError(
+        err instanceof Error
+          ? err.message
+          : 'Google Sign-In could not complete. Please allow popups and try again.'
+      );
     } finally {
       setIsAuthBusy(false);
     }
@@ -204,14 +225,33 @@ export default function App() {
       </header>
 
       {/* Active Workspace View */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 py-5 sm:py-6">
+      <main className="flex-1 max-w-6xl w-full mx-auto px-3 sm:px-6 py-5 sm:py-6 space-y-4">
+        {authError && (
+          <div className="px-4 py-3 rounded-lg bg-red-950/75 border border-red-700 text-xs text-red-100 flex items-start justify-between gap-3">
+            <span>{authError}</span>
+            <button
+              type="button"
+              onClick={() => setAuthError(null)}
+              className="font-mono underline shrink-0 min-h-[44px] px-2"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
         {activeTab === 'drive-batch' && (
           <DriveBatchPanel
             outputFolderName={outputFolderName}
             onOutputFolderNameChange={setOutputFolderName}
+            aiModelMode={aiModelMode}
+            onAiModelModeChange={setAiModelMode}
           />
         )}
-        {activeTab === 'signatures' && <AdSignatureLibraryPanel />}
+        {activeTab === 'signatures' && (
+          <AdSignatureLibraryPanel
+            aiModelMode={aiModelMode}
+            onAiModelModeChange={setAiModelMode}
+          />
+        )}
         {activeTab === 'rss' && (
           <RssFeedsPanel outputFolderName={outputFolderName} />
         )}

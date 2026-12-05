@@ -6,6 +6,7 @@ import {
   ensureNestedDriveWorkspaceHierarchy,
   getOrCreateDriveOutputFolder,
   sanitizeDriveEntryName,
+  sortDriveFolderCandidates,
   uploadBufferToGoogleDrive,
   upsertBufferToGoogleDrive,
 } from './drive.ts';
@@ -14,6 +15,7 @@ import {
   scanEpisodeAgainstSavedSignatures,
 } from './fingerprint.ts';
 import {
+  deleteAdSignatureRest,
   extractUidFromFirebaseJwt,
   fetchUserAdSignaturesRest,
   incrementAdSignatureHitCountRest,
@@ -24,22 +26,37 @@ import {
   buildChunkedNonExcludedSpans,
   detectShowNameFromIntroClipWithGemini,
   detectSilenceTimestampsWithFfmpeg,
+  hasGeminiApiKey,
+  parseGeminiRetryAfterMs,
+  refineAdEdgeByUtterancesWithGemini,
   scanAudioClipWithGeminiPass1,
   zoomBoundaryWithGeminiPass2,
 } from './gemini.ts';
+import { hasGroqApiKey } from './groq.ts';
 import { autoUpdateSavedRssFeedsAfterCut } from './rss.ts';
+import {
+  trashSignatureFilesFromDrive,
+  verifyCandidateSignatureBeforeSave,
+} from './signatureAudit.ts';
 import type {
+  AiModelMode,
   FinalAdReviewServerItem,
+  JobLiveProgress,
   PendingJobContext,
+  PipelinePhaseKey,
+  ServerAdSignature,
   ServerPipelineJobState,
 } from './types.ts';
 import {
   cleanupTmpFilesList,
   computeServerKeptIntervals,
+  detectPauseValleysInPcmWindow,
   execFileAsync,
   extractEmbeddedAudioTagsWithFfprobe,
   formatSec,
   getExactDurationWithFfprobe,
+  inferPodcastNetworkName,
+  inspectPodcastRssFeed,
   isUnresolvedOrGenericShowName,
   resolveAndFetchPodcastAudioFromUrl,
   runPodcastMetadataWaterfallSteps1To3,
@@ -50,9 +67,128 @@ import {
 
 const pipelineJobsMap = new Map<string, ServerPipelineJobState>();
 const pendingJobsMap = new Map<string, PendingJobContext>();
+const scheduledRetryTimersMap = new Map<
+  string,
+  ReturnType<typeof setTimeout>
+>();
+const scheduledStartCallbacksMap = new Map<string, () => void>();
 
 const PENDING_JOB_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours
 const SWEEP_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
+
+function cancelScheduledRetryTimer(jobId: string): void {
+  const existing = scheduledRetryTimersMap.get(jobId);
+  if (existing) {
+    clearTimeout(existing);
+    scheduledRetryTimersMap.delete(jobId);
+  }
+}
+
+function applyJobProgressInMemory(
+  job: ServerPipelineJobState,
+  next: Partial<JobLiveProgress> & { phase: PipelinePhaseKey }
+): void {
+  const now = Date.now();
+  const prev = job.progress;
+  const changedStep =
+    !prev ||
+    prev.phase !== next.phase ||
+    prev.waitingOn !== next.waitingOn ||
+    prev.subLabel !== next.subLabel;
+
+  job.progress = {
+    phase: next.phase,
+    percent: Math.max(
+      0,
+      Math.min(100, Math.round(next.percent ?? prev?.percent ?? 0))
+    ),
+    subLabel: next.subLabel ?? prev?.subLabel ?? job.stage,
+    ...(next.detail !== undefined
+      ? { detail: next.detail }
+      : prev?.detail !== undefined
+      ? { detail: prev.detail }
+      : {}),
+    ...(next.waitingOn !== undefined
+      ? { waitingOn: next.waitingOn }
+      : prev?.waitingOn !== undefined
+      ? { waitingOn: prev.waitingOn }
+      : {}),
+    ...(typeof next.subCurrent === 'number'
+      ? { subCurrent: next.subCurrent }
+      : {}),
+    ...(typeof next.subTotal === 'number' ? { subTotal: next.subTotal } : {}),
+    hitsFound: next.hitsFound ?? prev?.hitsFound ?? 0,
+    jobStartedAt: prev?.jobStartedAt ?? next.jobStartedAt ?? now,
+    phaseStartedAt: changedStep ? now : prev?.phaseStartedAt ?? now,
+  };
+  pipelineJobsMap.set(job.jobId, { ...job });
+}
+
+function isGeminiHighDemandError(msg: string): boolean {
+  const lower = String(msg || '').toLowerCase();
+  return (
+    lower.includes('high demand') ||
+    lower.includes('unavailable') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('overloaded') ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests') ||
+    lower.includes('temporarily unavailable') ||
+    lower.includes('quota') ||
+    lower.includes('daily quota exhausted') ||
+    lower.includes('per-minute') ||
+    lower.includes('"code":503') ||
+    lower.includes('"code":429') ||
+    /\b(503|429)\b/.test(lower)
+  );
+}
+
+function formatGeminiPipelineErrorForUi(errMsg: string): string {
+  const raw = String(errMsg || '').trim();
+  const lower = raw.toLowerCase();
+
+  if (raw.includes('[Models tried]')) {
+    return `${raw} — Paused cleanly with completed chunks and Stage 1 matches saved.`.slice(
+      0,
+      1000
+    );
+  }
+
+  const labelEndIdx = raw.indexOf('): ');
+  const stagePrefix =
+    labelEndIdx > 0 && /^Stage\s+2/i.test(raw)
+      ? `${raw.slice(0, labelEndIdx + 1)} — `
+      : '';
+
+  if (
+    lower.includes('resource_exhausted') ||
+    lower.includes('"code":429') ||
+    lower.includes('free_tier_requests') ||
+    lower.includes('quota')
+  ) {
+    const retryMs = parseGeminiRetryAfterMs(raw);
+    let resetNote = '';
+    if (retryMs && retryMs > 120_000) {
+      const totalMins = Math.round(retryMs / 60_000);
+      const hrs = Math.floor(totalMins / 60);
+      const mins = totalMins % 60;
+      resetNote =
+        hrs > 0 ? ` (resets in ~${hrs}h ${mins}m)` : ` (resets in ~${mins}m)`;
+    }
+    return `${stagePrefix}Gemini free-tier quota or rate limit reached${resetNote}. Paused cleanly with completed chunks and Stage 1 matches saved — retry later or add a billing-enabled API key in Settings > Secrets.`;
+  }
+
+  if (
+    lower.includes('"code":503') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded')
+  ) {
+    return `${stagePrefix}Gemini servers are experiencing temporary high demand. Paused cleanly with progress saved — tap Retry Now or Schedule Later.`;
+  }
+
+  return raw.slice(0, 1000);
+}
 
 let sweeperStarted = false;
 function startTmpFileSweeper(): void {
@@ -61,6 +197,8 @@ function startTmpFileSweeper(): void {
   const timer = setInterval(() => {
     const now = Date.now();
     for (const [jobId, ctx] of Array.from(pendingJobsMap.entries())) {
+      // Never sweep a job while a scheduled AI retry timer is waiting to fire
+      if (scheduledRetryTimersMap.has(jobId)) continue;
       if (now - ctx.lastTouchedMs > PENDING_JOB_TTL_MS) {
         pendingJobsMap.delete(jobId);
         void cleanupTmpFilesList(ctx.tmpFilesToClean);
@@ -85,6 +223,7 @@ async function incorporateApprovedAdSignature(
     endTime: number;
     reason?: string;
     previewWavPath?: string;
+    respectManualTrim?: boolean;
   },
   sourceType: 'stage3-auto' | 'manual-ui' = 'manual-ui'
 ): Promise<boolean> {
@@ -119,7 +258,7 @@ async function incorporateApprovedAdSignature(
           String(SCAN_SAMPLE_RATE),
           tmpFallbackScan,
         ],
-        { timeout: 35000 }
+        { timeout: 150000 }
       );
       if (fs.existsSync(tmpFallbackScan)) {
         pcmWavBuf = await fs.promises.readFile(tmpFallbackScan);
@@ -134,30 +273,17 @@ async function incorporateApprovedAdSignature(
     return false;
   }
 
-  const fp = extractServerPcmAcousticFingerprint(
-    pcmWavBuf,
-    SCAN_SAMPLE_RATE,
-    ad.startTime,
-    ad.endTime
-  );
-
-  const safeClipBase = sanitizeDriveEntryName(
-    `${driveHierarchy.showName} - ${ad.label} (${fp.durationSec}s)`,
-    fp.fingerprintHash
-  ).replace(/\s+/g, '_');
-
-  let uploadedClipId: string | undefined;
-  let uploadedClipLink: string | undefined;
-
-  try {
-    let wavBuffer: Buffer | null = null;
-    if (ad.previewWavPath && fs.existsSync(ad.previewWavPath)) {
-      wavBuffer = await fs.promises.readFile(ad.previewWavPath);
-    } else if (fs.existsSync(tmpInputPath)) {
-      const tmpAdWav = `${safePrefix}_learned_${Date.now()}_${Math.round(
+  // Produce a local candidate clip WAV so Gemini can audit exact start/end edges
+  // and compare ear-to-ear against existing saved signatures before saving.
+  let candidateWavPath: string | null = null;
+  if (ad.previewWavPath && fs.existsSync(ad.previewWavPath)) {
+    candidateWavPath = ad.previewWavPath;
+  } else if (fs.existsSync(tmpInputPath)) {
+    try {
+      const tmpCandWav = `${safePrefix}_cand_${Date.now()}_${Math.round(
         ad.startTime
       )}.wav`;
-      tmpFilesToClean.push(tmpAdWav);
+      tmpFilesToClean.push(tmpCandWav);
       await execFileAsync(
         'ffmpeg',
         [
@@ -168,7 +294,157 @@ async function incorporateApprovedAdSignature(
           '-ss',
           String(ad.startTime),
           '-t',
-          String(Math.max(1, Number((ad.endTime - ad.startTime).toFixed(1)))),
+          String(Math.max(1, Number((ad.endTime - ad.startTime).toFixed(2)))),
+          '-i',
+          tmpInputPath,
+          '-ac',
+          '1',
+          '-ar',
+          '16000',
+          tmpCandWav,
+        ],
+        { timeout: 25000 }
+      );
+      if (fs.existsSync(tmpCandWav)) {
+        candidateWavPath = tmpCandWav;
+      }
+    } catch (candErr) {
+      console.warn('Candidate clip slice warning:', candErr);
+    }
+  }
+
+  let effectiveStartSec = ad.startTime;
+  let effectiveEndSec = ad.endTime;
+  let effectiveLabel = ad.label;
+  let supersededSignatures: ServerAdSignature[] = [];
+
+  if (candidateWavPath && (hasGeminiApiKey() || hasGroqApiKey())) {
+    try {
+      const existingSigs = await fetchUserAdSignaturesRest(
+        job.ownerId,
+        firebaseIdToken,
+        driveHierarchy.showName,
+        ctx.networkName || job.networkName || ''
+      );
+      const verdict = await verifyCandidateSignatureBeforeSave({
+        accessToken,
+        candidateWavPath,
+        candidateStartSec: ad.startTime,
+        candidateEndSec: ad.endTime,
+        showName: driveHierarchy.showName,
+        label: ad.label,
+        category: ad.category,
+        existingSignatures: existingSigs,
+        tmpPrefix: `${safePrefix}_verify_${Date.now()}`,
+        tmpFilesToClean,
+        aiModelMode: ctx.aiModelMode || job.aiModelMode || 'balanced',
+      });
+
+      if (
+        verdict.action === 'duplicate-keep-existing' &&
+        verdict.matchedExistingSig
+      ) {
+        await incrementAdSignatureHitCountRest(
+          job.ownerId,
+          firebaseIdToken,
+          verdict.matchedExistingSig
+        );
+        return false;
+      }
+
+      if (
+        !ad.respectManualTrim &&
+        verdict.adjustedEndSec > verdict.adjustedStartSec + 1.0
+      ) {
+        const totalPcmDur = Math.max(
+          ad.endTime + 1,
+          Math.max(0, pcmWavBuf.length - 44) / (SCAN_SAMPLE_RATE * 2)
+        );
+        const snappedStart = snapCutBoundaryToMicroSilence(
+          pcmWavBuf,
+          SCAN_SAMPLE_RATE,
+          verdict.adjustedStartSec,
+          totalPcmDur,
+          0.25
+        );
+        const snappedEnd = snapCutBoundaryToMicroSilence(
+          pcmWavBuf,
+          SCAN_SAMPLE_RATE,
+          verdict.adjustedEndSec,
+          totalPcmDur,
+          0.25
+        );
+        if (snappedEnd > snappedStart + 1.0) {
+          effectiveStartSec = Number(snappedStart.toFixed(2));
+          effectiveEndSec = Number(snappedEnd.toFixed(2));
+        } else {
+          effectiveStartSec = verdict.adjustedStartSec;
+          effectiveEndSec = verdict.adjustedEndSec;
+        }
+      }
+
+      if (verdict.suggestedLabel) {
+        effectiveLabel = verdict.suggestedLabel;
+      }
+
+      if (
+        verdict.action === 'replace-existing' &&
+        verdict.supersededSignatures.length > 0
+      ) {
+        supersededSignatures = verdict.supersededSignatures;
+      }
+    } catch (verifyErr) {
+      console.info(
+        'Pre-save AI signature verification skipped (continuing with direct save):',
+        verifyErr instanceof Error ? verifyErr.message : String(verifyErr)
+      );
+    }
+  }
+
+  const fp = extractServerPcmAcousticFingerprint(
+    pcmWavBuf,
+    SCAN_SAMPLE_RATE,
+    effectiveStartSec,
+    effectiveEndSec
+  );
+
+  const safeClipBase = sanitizeDriveEntryName(
+    `${driveHierarchy.showName} - ${effectiveLabel} (${fp.durationSec}s)`,
+    fp.fingerprintHash
+  ).replace(/\s+/g, '_');
+
+  let uploadedClipId: string | undefined;
+  let uploadedClipLink: string | undefined;
+
+  try {
+    let wavBuffer: Buffer | null = null;
+    const boundariesChanged =
+      Math.abs(effectiveStartSec - ad.startTime) > 0.15 ||
+      Math.abs(effectiveEndSec - ad.endTime) > 0.15;
+
+    if (!boundariesChanged && candidateWavPath && fs.existsSync(candidateWavPath)) {
+      wavBuffer = await fs.promises.readFile(candidateWavPath);
+    } else if (fs.existsSync(tmpInputPath)) {
+      const tmpAdWav = `${safePrefix}_learned_${Date.now()}_${Math.round(
+        effectiveStartSec
+      )}.wav`;
+      tmpFilesToClean.push(tmpAdWav);
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-ss',
+          String(effectiveStartSec),
+          '-t',
+          String(
+            Math.max(
+              1,
+              Number((effectiveEndSec - effectiveStartSec).toFixed(2))
+            )
+          ),
           '-i',
           tmpInputPath,
           '-ac',
@@ -211,7 +487,8 @@ async function incorporateApprovedAdSignature(
         {
           signatureId,
           showName: driveHierarchy.showName,
-          label: ad.label,
+          ...(ctx.networkName ? { networkName: ctx.networkName } : {}),
+          label: effectiveLabel,
           category: ad.category,
           durationSec: fp.durationSec,
           fingerprintHash: fp.fingerprintHash,
@@ -244,18 +521,38 @@ async function incorporateApprovedAdSignature(
     console.warn('Approved signature JSON Drive upload warning:', jsonUploadErr);
   }
 
-  return saveOrDeduplicateAdSignatureRest(job.ownerId, firebaseIdToken, {
-    showName: driveHierarchy.showName,
-    label: ad.label,
-    category: ad.category,
-    durationSec: fp.durationSec,
-    fingerprintHash: fp.fingerprintHash,
-    headFingerprint: fp.headFingerprint,
-    tailFingerprint: fp.tailFingerprint,
-    fullFingerprint: fp.fullFingerprint,
-    driveSignatureFileLink,
-    sourceType,
-  });
+  const savedNew = await saveOrDeduplicateAdSignatureRest(
+    job.ownerId,
+    firebaseIdToken,
+    {
+      showName: driveHierarchy.showName,
+      ...(ctx.networkName ? { networkName: ctx.networkName } : {}),
+      label: effectiveLabel,
+      category: ad.category,
+      durationSec: fp.durationSec,
+      fingerprintHash: fp.fingerprintHash,
+      headFingerprint: fp.headFingerprint,
+      tailFingerprint: fp.tailFingerprint,
+      fullFingerprint: fp.fullFingerprint,
+      driveSignatureFileLink,
+      sourceType,
+    }
+  );
+
+  // If this complete new signature supersedes older partial/clipped duplicates, remove them cleanly
+  if (supersededSignatures.length > 0) {
+    for (const oldSig of supersededSignatures) {
+      if (oldSig.signatureId === signatureId) continue;
+      await deleteAdSignatureRest(
+        job.ownerId,
+        firebaseIdToken,
+        oldSig.signatureId
+      ).catch(() => {});
+      await trashSignatureFilesFromDrive(accessToken, oldSig).catch(() => 0);
+    }
+  }
+
+  return savedNew;
 }
 
 /**
@@ -274,6 +571,7 @@ async function finalizeStage4AndUploadToDrive(
     startTime: number;
     endTime: number;
     reason: string;
+    manuallyNudged?: boolean;
   }>,
   completionPrefixNote?: string
 ): Promise<void> {
@@ -296,10 +594,15 @@ async function finalizeStage4AndUploadToDrive(
   } = ctx;
 
   const updateProgress = async (
-    patch: Partial<ServerPipelineJobState>
+    patch: Partial<ServerPipelineJobState>,
+    progressPatch?: Partial<JobLiveProgress> & { phase: PipelinePhaseKey }
   ): Promise<void> => {
     Object.assign(job, patch);
-    pipelineJobsMap.set(job.jobId, { ...job });
+    if (progressPatch) {
+      applyJobProgressInMemory(job, progressPatch);
+    } else {
+      pipelineJobsMap.set(job.jobId, { ...job });
+    }
     await syncJobToFirestoreRest(job, firebaseIdToken);
   };
 
@@ -323,7 +626,7 @@ async function finalizeStage4AndUploadToDrive(
           String(SNAP_SAMPLE_RATE),
           tmpSnapWav,
         ],
-        { timeout: 35000 }
+        { timeout: 150000 }
       );
       if (fs.existsSync(tmpSnapWav)) {
         ctx.scanPcmWavBuf = await fs.promises.readFile(tmpSnapWav);
@@ -333,29 +636,37 @@ async function finalizeStage4AndUploadToDrive(
     }
   }
 
+  // Honor EXACT Stage 3 approved/adjusted cut timestamps (zero post-approval boundary drift)
   const sortedSegments = [...segmentsToStrip]
     .sort((a, b) => a.startTime - b.startTime)
     .map((seg) => {
-      const snappedStart = snapCutBoundaryToMicroSilence(
-        ctx.scanPcmWavBuf,
-        SNAP_SAMPLE_RATE,
-        seg.startTime,
-        totalDurationSec,
-        0.35
+      const exactStart = Number(
+        Math.max(0, Math.min(totalDurationSec, seg.startTime)).toFixed(3)
       );
-      const snappedEnd = snapCutBoundaryToMicroSilence(
-        ctx.scanPcmWavBuf,
-        SNAP_SAMPLE_RATE,
-        seg.endTime,
-        totalDurationSec,
-        0.35
+      const exactEnd = Number(
+        Math.max(exactStart, Math.min(totalDurationSec, seg.endTime)).toFixed(3)
       );
       return {
         ...seg,
-        startTime: snappedStart,
-        endTime: snappedEnd > snappedStart + 0.5 ? snappedEnd : seg.endTime,
+        startTime: exactStart,
+        endTime: exactEnd,
       };
-    });
+    })
+    .filter((seg) => seg.endTime > seg.startTime + 0.15);
+
+  // Bridge only microscopic <=0.15s inter-ad slivers between back-to-back confirmed spots
+  const renderStripIntervals: Array<{ startTime: number; endTime: number }> = [];
+  for (const seg of sortedSegments) {
+    const prev = renderStripIntervals[renderStripIntervals.length - 1];
+    if (prev && seg.startTime <= prev.endTime + 0.15) {
+      prev.endTime = Math.max(prev.endTime, seg.endTime);
+    } else {
+      renderStripIntervals.push({
+        startTime: seg.startTime,
+        endTime: seg.endTime,
+      });
+    }
+  }
 
   const estimatedFullFileTokens = Math.max(
     32,
@@ -377,23 +688,67 @@ async function finalizeStage4AndUploadToDrive(
     ).toFixed(1)
   );
 
-  await updateProgress({
-    learnedSignaturesCount,
-    recoveryAvailable: false,
-    approvalRequired: false,
-    pendingApprovalCount: 0,
-    stage:
-      'Removing Ads: Snapping micro-silences (±350ms) & rendering clean crossfaded MP3',
-  });
+  await updateProgress(
+    {
+      learnedSignaturesCount,
+      recoveryAvailable: false,
+      approvalRequired: false,
+      pendingApprovalCount: 0,
+      stage:
+        'Removing Ads: Applying exact approved cut timestamps & rendering crossfaded MP3',
+    },
+    {
+      phase: 'stage4',
+      percent: 88,
+      subLabel:
+        sortedSegments.length > 0
+          ? `Probing master & cutting ${sortedSegments.length} ad segment(s)`
+          : 'Verifying clean episode master',
+      detail: 'Preparing FFmpeg sample-accurate render',
+      waitingOn: 'FFmpeg',
+      hitsFound: sortedSegments.length,
+    }
+  );
+
+  // Ensure Stage 4 has a live input file on disk (recover from in-memory audioBuffer if needed)
+  let renderInputPath = tmpInputPath;
+  if (!fs.existsSync(renderInputPath) && audioBuffer && audioBuffer.length > 1024) {
+    const recoveredSrcPath = `${safePrefix}_recovered_src.mp3`;
+    tmpFilesToClean.push(recoveredSrcPath);
+    await fs.promises.writeFile(recoveredSrcPath, audioBuffer);
+    renderInputPath = recoveredSrcPath;
+  }
+
+  // Probe the actual decodable duration of renderInputPath so no kept slice ever seeks past EOF
+  const probedRenderDur = fs.existsSync(renderInputPath)
+    ? await getExactDurationWithFfprobe(renderInputPath)
+    : null;
+  const safeInputDurationSec =
+    probedRenderDur && probedRenderDur > 1.0
+      ? Math.min(totalDurationSec, probedRenderDur)
+      : totalDurationSec;
 
   const keptIntervals = computeServerKeptIntervals(
-    totalDurationSec,
-    sortedSegments,
+    safeInputDurationSec,
+    renderStripIntervals,
     {
       adTailPaddingSec: 0,
       completePreRollSweep: false,
     }
-  ).filter((k) => k.end - k.start >= 0.25);
+  )
+    .map((k) => ({
+      start: Math.max(0, Math.min(safeInputDurationSec, k.start)),
+      end: Math.max(0, Math.min(safeInputDurationSec, k.end)),
+    }))
+    .filter((k) => {
+      const len = k.end - k.start;
+      // Drop any slice too close to EOF or shorter than 0.35s so acrossfade never sees 0 audio frames
+      if (k.start >= safeInputDurationSec - 0.35) return false;
+      if (len < 0.35) return false;
+      // Drop microscopic <0.65s trailing dead-air slivers left after a post-roll ad right at EOF
+      if (k.end >= safeInputDurationSec - 0.05 && len < 0.65) return false;
+      return true;
+    });
 
   let cleanBuffer: Buffer | null = null;
   const crossfadeOverlapSec =
@@ -414,12 +769,120 @@ async function finalizeStage4AndUploadToDrive(
   const tmpCleanOutPath = `${safePrefix}_clean.mp3`;
   tmpFilesToClean.push(tmpFilterScriptPath, tmpCleanOutPath);
 
+  const renderKeptViaPartConcat = async (): Promise<Buffer | null> => {
+    const concatListPath = `${safePrefix}_concat_list.txt`;
+    tmpFilesToClean.push(concatListPath);
+    const partLines: string[] = [];
+    for (let idx = 0; idx < keptIntervals.length; idx++) {
+      const k = keptIntervals[idx];
+      const dur = Math.max(
+        0.1,
+        Math.min(k.end - k.start, safeInputDurationSec - k.start)
+      );
+      if (dur < 0.15) continue;
+      applyJobProgressInMemory(job, {
+        phase: 'stage4',
+        percent: 89 + Math.round((idx / Math.max(1, keptIntervals.length)) * 4),
+        subLabel: `Rendering kept segment ${idx + 1} of ${keptIntervals.length}`,
+        detail: 'Extracting crossfaded WAV slice with FFmpeg',
+        waitingOn: 'FFmpeg',
+        subCurrent: idx + 1,
+        subTotal: keptIntervals.length,
+        hitsFound: sortedSegments.length,
+      });
+      const partPath = `${safePrefix}_kept_${idx}.wav`;
+      tmpFilesToClean.push(partPath);
+      const fadeOutStart = Math.max(0, dur - 0.015).toFixed(3);
+      const af =
+        dur > 0.08
+          ? `afade=t=in:st=0:d=0.015,afade=t=out:st=${fadeOutStart}:d=0.015`
+          : 'anull';
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-hide_banner',
+          '-loglevel',
+          'error',
+          '-ss',
+          k.start.toFixed(3),
+          '-t',
+          dur.toFixed(3),
+          '-i',
+          renderInputPath,
+          '-af',
+          af,
+          '-vn',
+          '-c:a',
+          'pcm_s16le',
+          partPath,
+        ],
+        { timeout: 60000 }
+      );
+      if (fs.existsSync(partPath)) {
+        const partStat = await fs.promises.stat(partPath);
+        if (partStat.size > 1024) {
+          partLines.push(`file '${partPath.replace(/'/g, "'\\''")}'`);
+        }
+      }
+    }
+    if (partLines.length === 0) return null;
+    await fs.promises.writeFile(
+      concatListPath,
+      partLines.join('\n'),
+      'utf-8'
+    );
+    await execFileAsync(
+      'ffmpeg',
+      [
+        '-y',
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        concatListPath,
+        '-vn',
+        '-c:a',
+        'libmp3lame',
+        '-q:a',
+        '2',
+        tmpCleanOutPath,
+      ],
+      { timeout: 240000, maxBuffer: 8 * 1024 * 1024 }
+    );
+    if (fs.existsSync(tmpCleanOutPath)) {
+      const stat = await fs.promises.stat(tmpCleanOutPath);
+      if (stat.size > 1024) {
+        return fs.promises.readFile(tmpCleanOutPath);
+      }
+    }
+    return null;
+  };
+
   let ffmpegCutErrorMsg: string | null = null;
-  if (keptIntervals.length > 0 && fs.existsSync(tmpInputPath)) {
+  if (keptIntervals.length > 0 && fs.existsSync(renderInputPath)) {
+    applyJobProgressInMemory(job, {
+      phase: 'stage4',
+      percent: 90,
+      subLabel:
+        keptIntervals.length === 1
+          ? 'Encoding clean MP3 master'
+          : `Splicing & crossfading ${keptIntervals.length} segment(s)`,
+      detail: 'Encoding clean MP3 with FFmpeg (libmp3lame)',
+      waitingOn: 'FFmpeg',
+      hitsFound: sortedSegments.length,
+    });
     try {
       if (keptIntervals.length === 1) {
         const k0 = keptIntervals[0];
-        const dur0 = Math.max(0.25, k0.end - k0.start);
+        const dur0 = Math.max(
+          0.25,
+          Math.min(k0.end - k0.start, safeInputDurationSec - k0.start)
+        );
         await execFileAsync(
           'ffmpeg',
           [
@@ -432,7 +895,7 @@ async function finalizeStage4AndUploadToDrive(
             '-t',
             dur0.toFixed(3),
             '-i',
-            tmpInputPath,
+            renderInputPath,
             '-vn',
             '-c:a',
             'libmp3lame',
@@ -450,14 +913,17 @@ async function finalizeStage4AndUploadToDrive(
           'error',
         ];
         keptIntervals.forEach((k) => {
-          const dur = Math.max(0.25, k.end - k.start);
+          const dur = Math.max(
+            0.25,
+            Math.min(k.end - k.start, safeInputDurationSec - k.start)
+          );
           ffmpegArgs.push(
             '-ss',
             k.start.toFixed(3),
             '-t',
             dur.toFixed(3),
             '-i',
-            tmpInputPath
+            renderInputPath
           );
         });
 
@@ -496,77 +962,23 @@ async function finalizeStage4AndUploadToDrive(
           maxBuffer: 8 * 1024 * 1024,
         });
       } else {
-        const concatListPath = `${safePrefix}_concat_list.txt`;
-        tmpFilesToClean.push(concatListPath);
-        const partLines: string[] = [];
-        for (let idx = 0; idx < keptIntervals.length; idx++) {
-          const k = keptIntervals[idx];
-          const dur = Math.max(0.25, k.end - k.start);
-          const partPath = `${safePrefix}_kept_${idx}.wav`;
-          tmpFilesToClean.push(partPath);
-          const fadeOutStart = Math.max(0, dur - 0.015).toFixed(3);
-          const af =
-            dur > 0.08
-              ? `afade=t=in:st=0:d=0.015,afade=t=out:st=${fadeOutStart}:d=0.015`
-              : 'anull';
-          await execFileAsync(
-            'ffmpeg',
-            [
-              '-y',
-              '-hide_banner',
-              '-loglevel',
-              'error',
-              '-ss',
-              k.start.toFixed(3),
-              '-t',
-              dur.toFixed(3),
-              '-i',
-              tmpInputPath,
-              '-af',
-              af,
-              '-vn',
-              '-c:a',
-              'pcm_s16le',
-              partPath,
-            ],
-            { timeout: 60000 }
-          );
-          partLines.push(`file '${partPath.replace(/'/g, "'\\''")}'`);
-        }
-        await fs.promises.writeFile(
-          concatListPath,
-          partLines.join('\n'),
-          'utf-8'
-        );
-        await execFileAsync(
-          'ffmpeg',
-          [
-            '-y',
-            '-hide_banner',
-            '-loglevel',
-            'error',
-            '-f',
-            'concat',
-            '-safe',
-            '0',
-            '-i',
-            concatListPath,
-            '-vn',
-            '-c:a',
-            'libmp3lame',
-            '-q:a',
-            '2',
-            tmpCleanOutPath,
-          ],
-          { timeout: 240000, maxBuffer: 8 * 1024 * 1024 }
-        );
+        cleanBuffer = await renderKeptViaPartConcat();
       }
 
-      if (fs.existsSync(tmpCleanOutPath)) {
+      if (!cleanBuffer && fs.existsSync(tmpCleanOutPath)) {
         const stat = await fs.promises.stat(tmpCleanOutPath);
         if (stat.size > 1024) {
           cleanBuffer = await fs.promises.readFile(tmpCleanOutPath);
         }
+      }
+
+      // Safety fallback: if chained acrossfade exited 0 with an empty/header-only MP3,
+      // automatically re-render via safe per-part WAV extraction + concat demuxer.
+      if (!cleanBuffer && keptIntervals.length > 1 && keptIntervals.length <= 24) {
+        console.warn(
+          `Stage 4 acrossfade produced empty output for ${job.jobId}; falling back to per-part WAV concat.`
+        );
+        cleanBuffer = await renderKeptViaPartConcat();
       }
     } catch (filterCutErr) {
       ffmpegCutErrorMsg =
@@ -574,6 +986,18 @@ async function finalizeStage4AndUploadToDrive(
           ? filterCutErr.message
           : String(filterCutErr);
       console.error('Stage 4 FFmpeg sample-accurate cut failed:', filterCutErr);
+      // Also attempt per-part WAV concat fallback if chained acrossfade threw
+      if (keptIntervals.length > 1 && keptIntervals.length <= 24) {
+        try {
+          const fallbackBuf = await renderKeptViaPartConcat();
+          if (fallbackBuf && fallbackBuf.length > 1024) {
+            cleanBuffer = fallbackBuf;
+            ffmpegCutErrorMsg = null;
+          }
+        } catch (fallbackErr) {
+          console.error('Stage 4 per-part concat fallback failed:', fallbackErr);
+        }
+      }
     }
   }
 
@@ -636,9 +1060,19 @@ async function finalizeStage4AndUploadToDrive(
   const originalBackupName = `${labeledBase}_original.mp3`;
   const transcriptFileName = `${labeledBase}_Transcript.txt`;
 
-  await updateProgress({
-    stage: `Uploading "${cleanFileName}" to Google Drive "/${outputFolderName}/Shows/${driveHierarchy.showName}"`,
-  });
+  await updateProgress(
+    {
+      stage: `Uploading "${cleanFileName}" to Google Drive "/${outputFolderName}/Shows/${driveHierarchy.showName}"`,
+    },
+    {
+      phase: 'stage4',
+      percent: 94,
+      subLabel: `Uploading clean MP3 (${(cleanBuffer.length / (1024 * 1024)).toFixed(1)} MB)`,
+      detail: `Saving to /${outputFolderName}/Shows/${driveHierarchy.showName}`,
+      waitingOn: 'Google Drive',
+      hitsFound: sortedSegments.length,
+    }
+  );
 
   const uploadedClean = await upsertBufferToGoogleDrive(
     accessToken,
@@ -652,9 +1086,19 @@ async function finalizeStage4AndUploadToDrive(
   let originalDriveLink: string | undefined;
 
   if (job.saveOriginalToDrive) {
-    await updateProgress({
-      stage: `Uploading backup "${originalBackupName}" to "/${outputFolderName}/Shows/${driveHierarchy.showName}"`,
-    });
+    await updateProgress(
+      {
+        stage: `Uploading backup "${originalBackupName}" to "/${outputFolderName}/Shows/${driveHierarchy.showName}"`,
+      },
+      {
+        phase: 'stage4',
+        percent: 96,
+        subLabel: 'Uploading original backup MP3',
+        detail: `Saving backup to /${outputFolderName}/Shows/${driveHierarchy.showName}`,
+        waitingOn: 'Google Drive',
+        hitsFound: sortedSegments.length,
+      }
+    );
     const uploadedOrig = await upsertBufferToGoogleDrive(
       accessToken,
       driveHierarchy.showFolderId,
@@ -675,9 +1119,19 @@ async function finalizeStage4AndUploadToDrive(
   let transcriptDriveId: string | undefined;
   let transcriptDriveLink: string | undefined;
   try {
-    await updateProgress({
-      stage: `Uploading "${transcriptFileName}" to "/${outputFolderName}/Transcripts/${driveHierarchy.showName}"`,
-    });
+    await updateProgress(
+      {
+        stage: `Uploading "${transcriptFileName}" to "/${outputFolderName}/Transcripts/${driveHierarchy.showName}"`,
+      },
+      {
+        phase: 'stage4',
+        percent: 98,
+        subLabel: 'Saving cut log & syncing RSS feeds',
+        detail: `Uploading report to /Transcripts/${driveHierarchy.showName}`,
+        waitingOn: 'Google Drive',
+        hitsFound: sortedSegments.length,
+      }
+    );
     const transcriptReportLines: string[] = [
       `PODCUT STUDIO — CLEAN PODCAST MASTER & AD-STRIPPING REPORT`,
       `========================================================================`,
@@ -741,19 +1195,20 @@ async function finalizeStage4AndUploadToDrive(
       ? ` · ${rssAutoUpdatedCount} RSS feed${rssAutoUpdatedCount === 1 ? '' : 's'} auto-updated`
       : '';
 
-  await updateProgress({
-    status: 'completed',
-    recoveryAvailable: false,
-    approvalRequired: false,
-    pendingApprovalCount: 0,
-    adReviewPendingCount: 0,
-    stage: `${prefixLabel}Completed · Saved to "/${outputFolderName}/Shows/${driveHierarchy.showName}" (${tokenSavingsPct}% AI tokens saved · ${stage1MatchedCount} Stage 1 auto-matched · ${learnedSignaturesCount} new signatures learned${rssNote})`.slice(
-      0,
-      500
-    ),
-    cleanDriveFileId: uploadedClean.id,
-    cleanDriveFileLink: uploadedClean.webViewLink,
-    cleanFileName: uploadedClean.name,
+  await updateProgress(
+    {
+      status: 'completed',
+      recoveryAvailable: false,
+      approvalRequired: false,
+      pendingApprovalCount: 0,
+      adReviewPendingCount: 0,
+      stage: `${prefixLabel}Completed · Saved to "/${outputFolderName}/Shows/${driveHierarchy.showName}" (${tokenSavingsPct}% AI tokens saved · ${stage1MatchedCount} Stage 1 auto-matched · ${learnedSignaturesCount} new signatures learned${rssNote})`.slice(
+        0,
+        500
+      ),
+      cleanDriveFileId: uploadedClean.id,
+      cleanDriveFileLink: uploadedClean.webViewLink,
+      cleanFileName: uploadedClean.name,
     ...(originalDriveId ? { originalDriveFileId: originalDriveId } : {}),
     ...(originalDriveLink ? { originalDriveFileLink: originalDriveLink } : {}),
     ...(transcriptDriveId ? { transcriptDriveFileId: transcriptDriveId } : {}),
@@ -777,6 +1232,14 @@ async function finalizeStage4AndUploadToDrive(
     tokenSavingsPct,
     estimatedTokensUsed,
     estimatedFullFileTokens,
+  },
+  {
+    phase: 'stage4',
+    percent: 100,
+    subLabel: 'Completed & saved to Google Drive',
+    detail: `${sortedSegments.length} ad cut(s) · ${tokenSavingsPct}% AI tokens saved`,
+    waitingOn: 'Done',
+    hitsFound: sortedSegments.length,
   });
 
   await cleanupTmpFilesList(tmpFilesToClean);
@@ -795,10 +1258,15 @@ async function runStage2AiSweepAndZoom(
   let retainedForPause = false;
 
   const updateProgress = async (
-    patch: Partial<ServerPipelineJobState>
+    patch: Partial<ServerPipelineJobState>,
+    progressPatch?: Partial<JobLiveProgress> & { phase: PipelinePhaseKey }
   ): Promise<void> => {
     Object.assign(job, patch);
-    pipelineJobsMap.set(job.jobId, { ...job });
+    if (progressPatch) {
+      applyJobProgressInMemory(job, progressPatch);
+    } else {
+      pipelineJobsMap.set(job.jobId, { ...job });
+    }
     await syncJobToFirestoreRest(job, ctx.firebaseIdToken);
   };
 
@@ -839,13 +1307,23 @@ async function runStage2AiSweepAndZoom(
   let totalScannedSec = 0;
   let scannedClipsCount = 0;
 
-  await updateProgress({
-    status: 'running',
-    adReviewPendingCount: 0,
-    approvalRequired: false,
-    stage:
-      'Stage 2 (Pass 1): Detecting silence boundaries & building 5-minute scan chunks',
-  });
+  await updateProgress(
+    {
+      status: 'running',
+      adReviewPendingCount: 0,
+      approvalRequired: false,
+      stage:
+        'Stage 2 (Pass 1): Detecting silence boundaries & building 5-minute scan chunks',
+    },
+    {
+      phase: 'stage2',
+      percent: 29,
+      subLabel: 'Detecting silence valleys & planning 5-min chunks',
+      detail: 'Analyzing audio gaps locally with FFmpeg',
+      waitingOn: 'FFmpeg',
+      hitsFound: ctx.verifiedAdSegments.length,
+    }
+  );
 
   const silencePoints = await detectSilenceTimestampsWithFfmpeg(
     ctx.tmpInputPath,
@@ -856,7 +1334,7 @@ async function runStage2AiSweepAndZoom(
     excludedRanges: ctx.verifiedAdSegments,
     silencePoints,
     targetChunkSec: 300,
-    overlapSec: 10,
+    overlapSec: 25,
   });
 
   totalScannedSec = Number(
@@ -866,16 +1344,42 @@ async function runStage2AiSweepAndZoom(
   );
   scannedClipsCount = chunkSpans.length;
 
-  await updateProgress({
-    candidateClipsCount: scannedClipsCount,
-    candidateDurationSec: totalScannedSec,
-    stage:
-      chunkSpans.length > 0
-        ? `Stage 2 (Pass 1): Scanning ${chunkSpans.length} chunk(s) (${formatSec(
-            totalScannedSec
-          )}) with Gemini Flash-Lite`
-        : 'Stage 2 (0 AI Tokens): 100% of episode matched Stage 1 Ad Signatures!',
-  });
+  const initialPass1Mode: AiModelMode =
+    ctx.aiModelMode || job.aiModelMode || 'balanced';
+  const initialPass1Label =
+    initialPass1Mode === 'groq' ? 'Groq Whisper + Llama' : 'Gemini Flash-Lite';
+
+  await updateProgress(
+    {
+      candidateClipsCount: scannedClipsCount,
+      candidateDurationSec: totalScannedSec,
+      stage:
+        chunkSpans.length > 0
+          ? `Stage 2 (Pass 1): Scanning ${chunkSpans.length} chunk(s) (${formatSec(
+              totalScannedSec
+            )}) with ${initialPass1Label}`
+          : 'Stage 2 (0 AI Tokens): 100% of episode matched Stage 1 Ad Signatures!',
+    },
+    chunkSpans.length > 0
+      ? {
+          phase: 'stage2',
+          percent: 30,
+          subLabel: `Pass 1: Ready to scan ${chunkSpans.length} chunk(s) (${formatSec(totalScannedSec)})`,
+          detail: 'Preparing first chunk with FFmpeg',
+          waitingOn: 'FFmpeg',
+          subCurrent: 0,
+          subTotal: chunkSpans.length,
+          hitsFound: ctx.verifiedAdSegments.length,
+        }
+      : {
+          phase: 'stage2',
+          percent: 74,
+          subLabel: 'Bypassed AI scan (100% Stage 1 matched)',
+          detail: '0 AI tokens needed for this episode',
+          waitingOn: 'Stage 1 Bypass',
+          hitsFound: ctx.verifiedAdSegments.length,
+        }
+  );
 
   // Fallback intro show-name check if opening chunk doesn't cover first 15s
   const openingCoversFirst15 = Boolean(
@@ -929,14 +1433,62 @@ async function runStage2AiSweepAndZoom(
     await ensureCtxDriveFolders(job.showName || 'General Podcasts');
   }
 
+  const chunkKey = chunkSpans
+    .map((c) => `${c.clipStartSec.toFixed(1)}-${c.clipEndSec.toFixed(1)}`)
+    .join('|');
+  const completedPass1Set = new Set<number>();
+  if (ctx.pass1Checkpoint && ctx.pass1Checkpoint.chunkKey === chunkKey) {
+    pass1Candidates.push(...ctx.pass1Checkpoint.candidates);
+    debugMappings.push(...ctx.pass1Checkpoint.debugMappings);
+    for (const doneIdx of ctx.pass1Checkpoint.completedIndices) {
+      completedPass1Set.add(doneIdx);
+    }
+  } else {
+    ctx.pass1Checkpoint = {
+      chunkKey,
+      completedIndices: [],
+      candidates: [],
+      debugMappings: [],
+    };
+  }
+
   for (let idx = 0; idx < chunkSpans.length; idx++) {
     const ch = chunkSpans[idx];
+    const chunkRangeLabel = `${formatSec(ch.clipStartSec)}–${formatSec(ch.clipEndSec)}`;
+    if (completedPass1Set.has(idx)) {
+      applyJobProgressInMemory(job, {
+        phase: 'stage2',
+        percent:
+          30 + Math.round(((idx + 1) / Math.max(1, chunkSpans.length)) * 24),
+        subLabel: `Pass 1: Resuming past cached chunk ${idx + 1} of ${chunkSpans.length} (${chunkRangeLabel})`,
+        detail: `${ctx.verifiedAdSegments.length + pass1Candidates.length} hit(s) preserved`,
+        waitingOn: 'Checkpoint',
+        subCurrent: idx + 1,
+        subTotal: chunkSpans.length,
+        hitsFound: ctx.verifiedAdSegments.length + pass1Candidates.length,
+      });
+      continue;
+    }
+
     const chunkDur = Math.max(
       2,
       Number((ch.clipEndSec - ch.clipStartSec).toFixed(2))
     );
     const chunkMp3Path = `${ctx.safePrefix}_chunk_${idx}.mp3`;
     ctx.tmpFilesToClean.push(chunkMp3Path);
+
+    applyJobProgressInMemory(job, {
+      phase: 'stage2',
+      percent: 30 + Math.round((idx / Math.max(1, chunkSpans.length)) * 24),
+      subLabel: `Pass 1: Slicing chunk ${idx + 1} of ${chunkSpans.length} (${chunkRangeLabel})`,
+      detail: `Encoding audio slice with FFmpeg · ${
+        ctx.verifiedAdSegments.length + pass1Candidates.length
+      } hit(s) found so far`,
+      waitingOn: 'FFmpeg',
+      subCurrent: idx + 1,
+      subTotal: chunkSpans.length,
+      hitsFound: ctx.verifiedAdSegments.length + pass1Candidates.length,
+    });
 
     await execFileAsync(
       'ffmpeg',
@@ -958,7 +1510,7 @@ async function runStage2AiSweepAndZoom(
         '-c:a',
         'libmp3lame',
         '-b:a',
-        '24k',
+        '32k',
         chunkMp3Path,
       ],
       { timeout: 45000 }
@@ -970,22 +1522,56 @@ async function runStage2AiSweepAndZoom(
     const askIntroShowName =
       Boolean(ctx.showNameNeedsIntroFallback) && idx === 0 && isOpening;
 
-    await updateProgress({
-      stage: `Stage 2 (Pass 1): Scanning chunk ${idx + 1}/${
-        chunkSpans.length
-      } (${formatSec(ch.clipStartSec)}–${formatSec(ch.clipEndSec)})`,
-    });
+    const pass1Mode: AiModelMode =
+      ctx.aiModelMode || job.aiModelMode || 'balanced';
+    const pass1ModelLabel =
+      pass1Mode === 'groq' ? 'Groq Whisper + Llama' : 'Gemini Flash-Lite';
+
+    await updateProgress(
+      {
+        stage: `Stage 2 (Pass 1): Scanning chunk ${idx + 1}/${
+          chunkSpans.length
+        } (${chunkRangeLabel})`,
+      },
+      {
+        phase: 'stage2',
+        percent:
+          30 + Math.round(((idx + 0.25) / Math.max(1, chunkSpans.length)) * 24),
+        subLabel: `Pass 1: Scanning chunk ${idx + 1} of ${chunkSpans.length} (${chunkRangeLabel})`,
+        detail: `Scanning audio for ads · ${
+          ctx.verifiedAdSegments.length + pass1Candidates.length
+        } hit(s) found so far`,
+        waitingOn: pass1ModelLabel,
+        subCurrent: idx + 1,
+        subTotal: chunkSpans.length,
+        hitsFound: ctx.verifiedAdSegments.length + pass1Candidates.length,
+      }
+    );
 
     const result = await scanAudioClipWithGeminiPass1(
       chunkMp3Path,
       'audio/mp3',
       chunkDur,
-      `Episode Chunk ${idx + 1}/${chunkSpans.length} (${formatSec(
-        ch.clipStartSec
-      )}–${formatSec(ch.clipEndSec)})`,
+      `Episode Chunk ${idx + 1}/${chunkSpans.length} (${chunkRangeLabel})`,
       isOpening,
-      askIntroShowName
+      askIntroShowName,
+      pass1Mode
     );
+
+    applyJobProgressInMemory(job, {
+      phase: 'stage2',
+      percent:
+        30 + Math.round(((idx + 1) / Math.max(1, chunkSpans.length)) * 24),
+      subLabel: `Pass 1: Finished chunk ${idx + 1} of ${chunkSpans.length} (${chunkRangeLabel})`,
+      detail: `${result.ads.length} candidate(s) flagged in chunk`,
+      waitingOn: pass1ModelLabel,
+      subCurrent: idx + 1,
+      subTotal: chunkSpans.length,
+      hitsFound:
+        ctx.verifiedAdSegments.length +
+        pass1Candidates.length +
+        result.ads.length,
+    });
 
     if (askIntroShowName) {
       if (result.detected_show_name) {
@@ -1004,75 +1590,154 @@ async function runStage2AiSweepAndZoom(
           ch.clipEndSec
         )}] clean (ads: [])`.slice(0, 300)
       );
-      continue;
+    } else {
+      for (const adItem of result.ads) {
+        const masterStart = Number(
+          Math.max(0, ch.clipStartSec + adItem.start_offset_sec).toFixed(2)
+        );
+        const masterEnd = Number(
+          Math.min(
+            ctx.totalDurationSec,
+            ch.clipStartSec + adItem.end_offset_sec
+          ).toFixed(2)
+        );
+        if (masterEnd <= masterStart + 1.0) continue;
+
+        debugMappings.push(
+          `[Pass1 chunk=${ch.clipStartSec.toFixed(1)}s..${ch.clipEndSec.toFixed(
+            1
+          )}s] rough=${masterStart.toFixed(1)}s..${masterEnd.toFixed(
+            1
+          )}s (${Math.round(adItem.confidence * 100)}%): ${adItem.reason}`.slice(
+            0,
+            300
+          )
+        );
+
+        pass1Candidates.push({
+          startSec: masterStart,
+          endSec: masterEnd,
+          confidence: adItem.confidence,
+          reason: adItem.reason,
+          clipStartSec: ch.clipStartSec,
+          clipEndSec: ch.clipEndSec,
+          startOffsetSec: adItem.start_offset_sec,
+          endOffsetSec: adItem.end_offset_sec,
+        });
+      }
     }
 
-    for (const adItem of result.ads) {
-      const masterStart = Number(
-        Math.max(0, ch.clipStartSec + adItem.start_offset_sec).toFixed(2)
+    completedPass1Set.add(idx);
+    if (ctx.pass1Checkpoint) {
+      ctx.pass1Checkpoint.completedIndices = Array.from(completedPass1Set).sort(
+        (a, b) => a - b
       );
-      const masterEnd = Number(
-        Math.min(
-          ctx.totalDurationSec,
-          ch.clipStartSec + adItem.end_offset_sec
-        ).toFixed(2)
-      );
-      if (masterEnd <= masterStart + 1.0) continue;
+      ctx.pass1Checkpoint.candidates = [...pass1Candidates];
+      ctx.pass1Checkpoint.debugMappings = [...debugMappings];
+    }
 
-      debugMappings.push(
-        `[Pass1 chunk=${ch.clipStartSec.toFixed(1)}s..${ch.clipEndSec.toFixed(
-          1
-        )}s] rough=${masterStart.toFixed(1)}s..${masterEnd.toFixed(
-          1
-        )}s (${Math.round(adItem.confidence * 100)}%): ${adItem.reason}`.slice(
-          0,
-          300
-        )
-      );
-
-      pass1Candidates.push({
-        startSec: masterStart,
-        endSec: masterEnd,
-        confidence: adItem.confidence,
-        reason: adItem.reason,
-        clipStartSec: ch.clipStartSec,
-        clipEndSec: ch.clipEndSec,
-        startOffsetSec: adItem.start_offset_sec,
-        endOffsetSec: adItem.end_offset_sec,
-      });
+    if (idx < chunkSpans.length - 1) {
+      await new Promise((r) => setTimeout(r, 1200));
     }
   }
+
+  const subtractStage1Spans = (
+    startSec: number,
+    endSec: number,
+    minSubDurSec: number
+  ): Array<{ startSec: number; endSec: number }> => {
+    let remaining: Array<{ startSec: number; endSec: number }> = [
+      { startSec, endSec },
+    ];
+    for (const s1 of ctx.verifiedAdSegments) {
+      const next: Array<{ startSec: number; endSec: number }> = [];
+      for (const seg of remaining) {
+        if (s1.endTime <= seg.startSec || s1.startTime >= seg.endSec) {
+          next.push(seg);
+          continue;
+        }
+        if (s1.startTime - seg.startSec >= minSubDurSec) {
+          next.push({ startSec: seg.startSec, endSec: s1.startTime });
+        }
+        if (seg.endSec - s1.endTime >= minSubDurSec) {
+          next.push({ startSec: s1.endTime, endSec: seg.endSec });
+        }
+      }
+      remaining = next;
+      if (remaining.length === 0) break;
+    }
+    return remaining;
+  };
 
   // Deduplicate & merge overlapping Pass 1 hits across chunk seam overlaps before Pass 2 Zoom
   pass1Candidates.sort((a, b) => a.startSec - b.startSec);
   const roughMerged: typeof pass1Candidates = [];
   for (const cand of pass1Candidates) {
-    const overlapsStage1 = ctx.verifiedAdSegments.some((s1) => {
-      const ov = Math.max(
-        0,
-        Math.min(cand.endSec, s1.endTime) -
-          Math.max(cand.startSec, s1.startTime)
-      );
-      return (
-        ov >=
-        0.5 * Math.min(cand.endSec - cand.startSec, s1.endTime - s1.startTime)
-      );
-    });
-    if (overlapsStage1) continue;
-
-    const prev = roughMerged[roughMerged.length - 1];
-    if (prev && cand.startSec <= prev.endSec + 2.0) {
-      prev.endSec = Math.max(prev.endSec, cand.endSec);
-      if (cand.confidence > prev.confidence) {
-        prev.confidence = cand.confidence;
-        prev.reason = cand.reason;
+    const uncoveredSpans = subtractStage1Spans(cand.startSec, cand.endSec, 2.0);
+    for (const sub of uncoveredSpans) {
+      const prev = roughMerged[roughMerged.length - 1];
+      if (prev && sub.startSec <= prev.endSec + 2.0) {
+        prev.endSec = Math.max(prev.endSec, sub.endSec);
+        if (cand.confidence > prev.confidence) {
+          prev.confidence = cand.confidence;
+          prev.reason = cand.reason;
+        }
+      } else {
+        roughMerged.push({
+          ...cand,
+          startSec: Number(sub.startSec.toFixed(2)),
+          endSec: Number(sub.endSec.toFixed(2)),
+        });
       }
-    } else {
-      roughMerged.push({ ...cand });
     }
   }
 
-  // PASS 2: Precision Boundary Zoom (16 kHz WAV [start-10s..end+10s] -> gemini-4-hydrogen)
+  // PASS 2A + 2B: Spot Separation Zoom + Dual-Edge 16s Micro-Zoom anchored to DSP PCM pauses
+  const getNearbyPauseTimestamps = (
+    targetSec: number,
+    radiusSec = 4.0
+  ): number[] => {
+    const winStart = Math.max(0, targetSec - radiusSec);
+    const winEnd = Math.min(ctx.totalDurationSec, targetSec + radiusSec);
+    const valleys = detectPauseValleysInPcmWindow(
+      ctx.scanPcmWavBuf,
+      8000,
+      winStart,
+      winEnd,
+      0.1
+    );
+    return valleys
+      .sort(
+        (a, b) =>
+          Math.abs(a.midSec - targetSec) - Math.abs(b.midSec - targetSec)
+      )
+      .slice(0, 6)
+      .map((v) => Number(v.midSec.toFixed(2)))
+      .sort((a, b) => a - b);
+  };
+
+  const hasCleanPauseNear = (
+    targetSec: number,
+    maxDistSec = 0.45,
+    minPauseSec = 0.18
+  ): boolean => {
+    const winStart = Math.max(0, targetSec - maxDistSec - 0.5);
+    const winEnd = Math.min(ctx.totalDurationSec, targetSec + maxDistSec + 0.5);
+    const valleys = detectPauseValleysInPcmWindow(
+      ctx.scanPcmWavBuf,
+      8000,
+      winStart,
+      winEnd,
+      minPauseSec
+    );
+    return valleys.some(
+      (v) =>
+        (targetSec >= v.startSec - maxDistSec &&
+          targetSec <= v.endSec + maxDistSec) ||
+        Math.abs(v.midSec - targetSec) <= maxDistSec
+    );
+  };
+
   const rawZoomedAds: Array<{
     category: string;
     label: string;
@@ -1082,30 +1747,78 @@ async function runStage2AiSweepAndZoom(
     clipEndSec: number;
     startOffsetSec: number;
     endOffsetSec: number;
+    beforeAdWords: string;
     firstAdWords: string;
     lastAdWords: string;
+    afterAdWords: string;
+    startEdgeQuality: 'clean-pause' | 'tight-review';
+    endEdgeQuality: 'clean-pause' | 'tight-review';
+    startEdgeNote: string;
+    endEdgeNote: string;
     confidence: number;
     reason: string;
   }> = [];
 
+  const aiModelMode: AiModelMode =
+    ctx.aiModelMode || job.aiModelMode || 'balanced';
+  const pass2ModelLabel =
+    aiModelMode === 'groq'
+      ? 'Groq Whisper + Llama'
+      : aiModelMode === 'flash-lite'
+      ? 'Gemini Flash-Lite'
+      : 'Gemini 4';
+
   if (roughMerged.length > 0) {
-    await updateProgress({
-      stage: `Stage 2 (Pass 2): Precision-zooming ${roughMerged.length} candidate ad boundary(s) with Gemini 4`,
-    });
+    await updateProgress(
+      {
+        stage: `Stage 2 (Pass 2A/2B): Splitting spots & micro-zooming edges for ${roughMerged.length} ad break(s) with ${pass2ModelLabel}`,
+      },
+      {
+        phase: 'stage2',
+        percent: 55,
+        subLabel: `Pass 2: Zooming ${roughMerged.length} flagged ad break(s)`,
+        detail: 'Separating back-to-back spots & refining edges',
+        waitingOn: pass2ModelLabel,
+        subCurrent: 0,
+        subTotal: roughMerged.length,
+        hitsFound: ctx.verifiedAdSegments.length + roughMerged.length,
+      }
+    );
   }
 
   for (let idx = 0; idx < roughMerged.length; idx++) {
     const rough = roughMerged[idx];
     const ZOOM_PAD_SEC = 10.0;
-    const zoomStartSec = Number(
-      Math.max(0, rough.startSec - ZOOM_PAD_SEC).toFixed(2)
-    );
-    const zoomEndSec = Number(
-      Math.min(ctx.totalDurationSec, rough.endSec + ZOOM_PAD_SEC).toFixed(2)
-    );
+    let rawZoomStart = Math.max(0, rough.startSec - ZOOM_PAD_SEC);
+    let rawZoomEnd = Math.min(ctx.totalDurationSec, rough.endSec + ZOOM_PAD_SEC);
+
+    // Prevent Pass 2A zoom padding from reaching deep inside an adjacent Stage 1 signature hit
+    // and re-detecting the already-matched signature as a duplicate "new" spot.
+    for (const s1 of ctx.verifiedAdSegments) {
+      if (s1.endTime <= rough.startSec + 1.0 && s1.endTime > rawZoomStart) {
+        rawZoomStart = Math.max(rawZoomStart, Math.min(rough.startSec, s1.endTime - 1.0));
+      }
+      if (s1.startTime >= rough.endSec - 1.0 && s1.startTime < rawZoomEnd) {
+        rawZoomEnd = Math.min(rawZoomEnd, Math.max(rough.endSec, s1.startTime + 1.0));
+      }
+    }
+
+    const zoomStartSec = Number(rawZoomStart.toFixed(2));
+    const zoomEndSec = Number(rawZoomEnd.toFixed(2));
     const zoomDur = Math.max(2, Number((zoomEndSec - zoomStartSec).toFixed(2)));
     const zoomWavPath = `${ctx.safePrefix}_pass2_zoom_${idx}.wav`;
     ctx.tmpFilesToClean.push(zoomWavPath);
+
+    applyJobProgressInMemory(job, {
+      phase: 'stage2',
+      percent: 55 + Math.round((idx / Math.max(1, roughMerged.length)) * 19),
+      subLabel: `Pass 2: Zooming ad break ${idx + 1} of ${roughMerged.length} (${formatSec(rough.startSec)}–${formatSec(rough.endSec)})`,
+      detail: 'Extracting ±10s high-precision zoom clip with FFmpeg',
+      waitingOn: 'FFmpeg',
+      subCurrent: idx + 1,
+      subTotal: roughMerged.length,
+      hitsFound: ctx.verifiedAdSegments.length + rawZoomedAds.length,
+    });
 
     await execFileAsync(
       'ffmpeg',
@@ -1137,13 +1850,26 @@ async function runStage2AiSweepAndZoom(
     const approxStartInClip = Math.max(0, rough.startSec - zoomStartSec);
     const approxEndInClip = Math.min(zoomDur, rough.endSec - zoomStartSec);
 
+    applyJobProgressInMemory(job, {
+      phase: 'stage2',
+      percent:
+        55 + Math.round(((idx + 0.3) / Math.max(1, roughMerged.length)) * 19),
+      subLabel: `Pass 2: Zooming ad break ${idx + 1} of ${roughMerged.length} (${formatSec(zoomStartSec)}–${formatSec(zoomEndSec)})`,
+      detail: 'Separating spots & locating approximate edges',
+      waitingOn: pass2ModelLabel,
+      subCurrent: idx + 1,
+      subTotal: roughMerged.length,
+      hitsFound: ctx.verifiedAdSegments.length + rawZoomedAds.length,
+    });
+
     const zoomedAds = await zoomBoundaryWithGeminiPass2(
       zoomWavPath,
       zoomDur,
       approxStartInClip,
       approxEndInClip,
       `Zoom #${idx + 1} (${formatSec(zoomStartSec)}–${formatSec(zoomEndSec)})`,
-      rough.reason
+      rough.reason,
+      aiModelMode
     );
 
     if (zoomedAds.length === 0) {
@@ -1155,44 +1881,353 @@ async function runStage2AiSweepAndZoom(
       continue;
     }
 
-    for (const z of zoomedAds) {
-      const rawMasterStart = Math.max(0, zoomStartSec + z.start_offset_sec);
-      const rawMasterEnd = Math.min(
+    for (let sIdx = 0; sIdx < zoomedAds.length; sIdx++) {
+      const z = zoomedAds[sIdx];
+      const pass2Start = Math.max(0, zoomStartSec + z.start_offset_sec);
+      const pass2End = Math.min(
         ctx.totalDurationSec,
         zoomStartSec + z.end_offset_sec
       );
+      if (pass2End <= pass2Start + 0.8) continue;
 
-      const snappedStart = snapCutBoundaryToMicroSilence(
-        ctx.scanPcmWavBuf,
-        8000,
-        rawMasterStart,
-        ctx.totalDurationSec,
-        0.35
-      );
-      const snappedEnd = snapCutBoundaryToMicroSilence(
-        ctx.scanPcmWavBuf,
-        8000,
-        rawMasterEnd,
-        ctx.totalDurationSec,
-        0.35
-      );
-      const masterStartSec = Number(snappedStart.toFixed(2));
+      const prevSpot = sIdx > 0 ? zoomedAds[sIdx - 1] : null;
+      const nextSpot = sIdx < zoomedAds.length - 1 ? zoomedAds[sIdx + 1] : null;
+
+      // Also check if an already-matched Stage 1 signature sits immediately before or after this spot
+      // so Pass 2B edge refinement treats it as a back-to-back seam and never expands into the Stage 1 ad.
+      const adjacentPrevStage1 = !prevSpot
+        ? ctx.verifiedAdSegments.find(
+            (s1) =>
+              s1.endTime <= pass2Start + 2.0 &&
+              pass2Start - s1.endTime <= 4.0
+          )
+        : undefined;
+      const adjacentNextStage1 = !nextSpot
+        ? ctx.verifiedAdSegments.find(
+            (s1) =>
+              s1.startTime >= pass2End - 2.0 &&
+              s1.startTime - pass2End <= 4.0
+          )
+        : undefined;
+
+      const prevSpotLabel =
+        prevSpot?.sponsor_or_spot_label ||
+        (adjacentPrevStage1
+          ? adjacentPrevStage1.label
+              .replace(/\s*\[Stage 1 Auto-Match\]$/i, '')
+              .trim()
+          : undefined);
+      const nextSpotLabel =
+        nextSpot?.sponsor_or_spot_label ||
+        (adjacentNextStage1
+          ? adjacentNextStage1.label
+              .replace(/\s*\[Stage 1 Auto-Match\]$/i, '')
+              .trim()
+          : undefined);
+      const minAllowedStart = prevSpot
+        ? Math.max(0, zoomStartSec + prevSpot.start_offset_sec + 0.5)
+        : adjacentPrevStage1
+        ? Math.max(0, adjacentPrevStage1.endTime - 0.35)
+        : 0;
+      const maxAllowedEnd = nextSpot
+        ? Math.min(
+            ctx.totalDurationSec,
+            zoomStartSec + nextSpot.end_offset_sec - 0.5
+          )
+        : adjacentNextStage1
+        ? Math.min(ctx.totalDurationSec, adjacentNextStage1.startTime + 0.35)
+        : ctx.totalDurationSec;
+
+      let refinedStart = pass2Start;
+      let refinedEnd = pass2End;
+      let startUtteranceLocked = false;
+      let endUtteranceLocked = false;
+      let beforeAdWords = z.before_ad_words;
+      let firstAdWords = z.first_ad_words;
+      let lastAdWords = z.last_ad_words;
+      let afterAdWords = z.after_ad_words;
+      let startEdgeQuality: 'clean-pause' | 'tight-review' = 'clean-pause';
+      let endEdgeQuality: 'clean-pause' | 'tight-review' = 'clean-pause';
+      let startEdgeNote = '';
+      let endEdgeNote = '';
+
+      // PASS 2B-START: Zero-Drift Utterance-Sliced Opening Edge Refinement (+ auto-expansion for missed starts)
+      if (pass2Start <= 0.35) {
+        refinedStart = 0;
+        startUtteranceLocked = true;
+        startEdgeQuality = 'clean-pause';
+        startEdgeNote = 'Starts at episode opening (0:00)';
+      } else {
+        const EDGE_HALF_SEC = 10.0;
+        let centerStart = pass2Start;
+        for (let expandPass = 0; expandPass < 3; expandPass++) {
+          const edgeWinStart = Number(
+            Math.max(minAllowedStart, centerStart - EDGE_HALF_SEC).toFixed(2)
+          );
+          const edgeWinEnd = Number(
+            Math.min(
+              Math.min(ctx.totalDurationSec, pass2End - 0.3),
+              centerStart + EDGE_HALF_SEC
+            ).toFixed(2)
+          );
+          const edgeDur = Number((edgeWinEnd - edgeWinStart).toFixed(2));
+          if (edgeDur < 1.5) break;
+
+          const edgeStartWavPath = `${ctx.safePrefix}_pass2b_s_${idx}_${sIdx}_${expandPass}.wav`;
+          ctx.tmpFilesToClean.push(edgeStartWavPath);
+
+          try {
+            await execFileAsync(
+              'ffmpeg',
+              [
+                '-y',
+                '-hide_banner',
+                '-loglevel',
+                'error',
+                '-ss',
+                String(edgeWinStart),
+                '-t',
+                String(edgeDur),
+                '-i',
+                ctx.tmpInputPath,
+                '-ac',
+                '1',
+                '-ar',
+                '16000',
+                edgeStartWavPath,
+              ],
+              { timeout: 25000 }
+            );
+
+            if (!fs.existsSync(edgeStartWavPath)) break;
+            totalScannedSec = Number((totalScannedSec + edgeDur).toFixed(1));
+            scannedClipsCount++;
+
+            applyJobProgressInMemory(job, {
+              phase: 'stage2',
+              percent:
+                55 +
+                Math.round(((idx + 0.55) / Math.max(1, roughMerged.length)) * 19),
+              subLabel: `Pass 2: Refining opening edge on break ${idx + 1}/${roughMerged.length} (spot ${sIdx + 1}/${zoomedAds.length})`,
+              detail: `Aligning cut to spoken-word pause (${formatSec(edgeWinStart)}–${formatSec(edgeWinEnd)})`,
+              waitingOn: pass2ModelLabel,
+              subCurrent: idx + 1,
+              subTotal: roughMerged.length,
+              hitsFound: ctx.verifiedAdSegments.length + rawZoomedAds.length,
+            });
+
+            const startRef = await refineAdEdgeByUtterancesWithGemini({
+              edge: 'start',
+              edgeWavPath: edgeStartWavPath,
+              clipDurationSec: edgeDur,
+              roughBoundaryInClipSec: Math.max(
+                0,
+                Math.min(edgeDur, centerStart - edgeWinStart)
+              ),
+              sponsorLabel: z.sponsor_or_spot_label || 'commercial spot',
+              adjacentSpotLabel: prevSpotLabel,
+              windowLabel: `Start Edge #${idx + 1}.${sIdx + 1} (${formatSec(
+                edgeWinStart
+              )}–${formatSec(edgeWinEnd)})`,
+              aiModelMode,
+            });
+
+            if (!startRef) break;
+
+            if (
+              startRef.needsExpansion &&
+              edgeWinStart > minAllowedStart + 0.5 &&
+              expandPass < 2
+            ) {
+              // Ad was already playing at the very start of the window -> expand 12s earlier!
+              centerStart = Math.max(minAllowedStart, edgeWinStart - 4.0);
+              continue;
+            }
+
+            const candidateStart = Math.max(
+              minAllowedStart,
+              Math.min(
+                ctx.totalDurationSec,
+                edgeWinStart + startRef.boundarySec
+              )
+            );
+            if (startRef.adDetectedInWindow && candidateStart < pass2End - 0.6) {
+              refinedStart = candidateStart;
+              startUtteranceLocked = true;
+            }
+            if (startRef.keptHostWords) beforeAdWords = startRef.keptHostWords;
+            if (startRef.adEdgeWords) firstAdWords = startRef.adEdgeWords;
+            startEdgeQuality = startRef.edgeQuality;
+            startEdgeNote = startRef.edgeNote;
+            break;
+          } catch (edgeErr) {
+            console.warn('Pass 2B utterance start refinement fallback:', edgeErr);
+            break;
+          }
+        }
+      }
+
+      // PASS 2B-END: Zero-Drift Utterance-Sliced Closing Edge Refinement (+ auto-expansion for missed ends)
+      if (pass2End >= ctx.totalDurationSec - 0.35) {
+        refinedEnd = ctx.totalDurationSec;
+        endUtteranceLocked = true;
+        endEdgeQuality = 'clean-pause';
+        endEdgeNote = 'Runs cleanly to episode end';
+      } else {
+        const EDGE_HALF_SEC = 10.0;
+        let centerEnd = pass2End;
+        for (let expandPass = 0; expandPass < 3; expandPass++) {
+          const edgeWinStart = Number(
+            Math.max(
+              Math.max(0, refinedStart + 0.3),
+              centerEnd - EDGE_HALF_SEC
+            ).toFixed(2)
+          );
+          const edgeWinEnd = Number(
+            Math.min(maxAllowedEnd, centerEnd + EDGE_HALF_SEC).toFixed(2)
+          );
+          const edgeDur = Number((edgeWinEnd - edgeWinStart).toFixed(2));
+          if (edgeDur < 1.5) break;
+
+          const edgeEndWavPath = `${ctx.safePrefix}_pass2b_e_${idx}_${sIdx}_${expandPass}.wav`;
+          ctx.tmpFilesToClean.push(edgeEndWavPath);
+
+          try {
+            await execFileAsync(
+              'ffmpeg',
+              [
+                '-y',
+                '-hide_banner',
+                '-loglevel',
+                'error',
+                '-ss',
+                String(edgeWinStart),
+                '-t',
+                String(edgeDur),
+                '-i',
+                ctx.tmpInputPath,
+                '-ac',
+                '1',
+                '-ar',
+                '16000',
+                edgeEndWavPath,
+              ],
+              { timeout: 25000 }
+            );
+
+            if (!fs.existsSync(edgeEndWavPath)) break;
+            totalScannedSec = Number((totalScannedSec + edgeDur).toFixed(1));
+            scannedClipsCount++;
+
+            applyJobProgressInMemory(job, {
+              phase: 'stage2',
+              percent:
+                55 +
+                Math.round(((idx + 0.8) / Math.max(1, roughMerged.length)) * 19),
+              subLabel: `Pass 2: Refining closing edge on break ${idx + 1}/${roughMerged.length} (spot ${sIdx + 1}/${zoomedAds.length})`,
+              detail: `Aligning return to episode content (${formatSec(edgeWinStart)}–${formatSec(edgeWinEnd)})`,
+              waitingOn: pass2ModelLabel,
+              subCurrent: idx + 1,
+              subTotal: roughMerged.length,
+              hitsFound: ctx.verifiedAdSegments.length + rawZoomedAds.length,
+            });
+
+            const endRef = await refineAdEdgeByUtterancesWithGemini({
+              edge: 'end',
+              edgeWavPath: edgeEndWavPath,
+              clipDurationSec: edgeDur,
+              roughBoundaryInClipSec: Math.max(
+                0,
+                Math.min(edgeDur, centerEnd - edgeWinStart)
+              ),
+              sponsorLabel: z.sponsor_or_spot_label || 'commercial spot',
+              adjacentSpotLabel: nextSpotLabel,
+              windowLabel: `End Edge #${idx + 1}.${sIdx + 1} (${formatSec(
+                edgeWinStart
+              )}–${formatSec(edgeWinEnd)})`,
+              aiModelMode,
+            });
+
+            if (!endRef) break;
+
+            if (
+              endRef.needsExpansion &&
+              edgeWinEnd < maxAllowedEnd - 0.5 &&
+              expandPass < 2
+            ) {
+              // Ad was still playing at the very end of the window -> expand 12s later!
+              centerEnd = Math.min(maxAllowedEnd, edgeWinEnd + 4.0);
+              continue;
+            }
+
+            const candidateEnd = Math.max(
+              0,
+              Math.min(maxAllowedEnd, edgeWinStart + endRef.boundarySec)
+            );
+            if (endRef.adDetectedInWindow && candidateEnd > refinedStart + 0.6) {
+              refinedEnd = candidateEnd;
+              endUtteranceLocked = true;
+            }
+            if (endRef.adEdgeWords) lastAdWords = endRef.adEdgeWords;
+            if (endRef.keptHostWords) afterAdWords = endRef.keptHostWords;
+            endEdgeQuality = endRef.edgeQuality;
+            endEdgeNote = endRef.edgeNote;
+            break;
+          } catch (edgeErr) {
+            console.warn('Pass 2B utterance end refinement fallback:', edgeErr);
+            break;
+          }
+        }
+      }
+
+      if (refinedEnd <= refinedStart + 0.6) {
+        refinedStart = pass2Start;
+        refinedEnd = pass2End;
+        startUtteranceLocked = false;
+        endUtteranceLocked = false;
+      }
+
+      // Only apply micro-silence fallback snapping if utterance refinement could not lock an exact PCM pause
+      const finalStart = startUtteranceLocked
+        ? refinedStart
+        : snapCutBoundaryToMicroSilence(
+            ctx.scanPcmWavBuf,
+            8000,
+            refinedStart,
+            ctx.totalDurationSec,
+            0.3,
+            'inward-start'
+          );
+      const finalEnd = endUtteranceLocked
+        ? refinedEnd
+        : snapCutBoundaryToMicroSilence(
+            ctx.scanPcmWavBuf,
+            8000,
+            refinedEnd,
+            ctx.totalDurationSec,
+            0.3,
+            'inward-end'
+          );
+      const masterStartSec = Number(finalStart.toFixed(2));
       const masterEndSec = Number(
-        (snappedEnd > snappedStart + 0.8 ? snappedEnd : rawMasterEnd).toFixed(2)
+        (finalEnd > finalStart + 0.6 ? finalEnd : refinedEnd).toFixed(2)
       );
 
-      if (masterEndSec <= masterStartSec + 1.0) continue;
+      if (masterEndSec <= masterStartSec + 0.6) continue;
 
       debugMappings.push(
-        `[Pass2 zoom=${zoomStartSec.toFixed(1)}s..${zoomEndSec.toFixed(
+        `[Pass2A/2B zoom=${zoomStartSec.toFixed(1)}s..${zoomEndSec.toFixed(
           1
-        )}s] master=${masterStartSec.toFixed(2)}s..${masterEndSec.toFixed(
+        )}s] spot="${z.sponsor_or_spot_label || z.spot_type}" master=${masterStartSec.toFixed(
           2
-        )}s (${Math.round(z.confidence * 100)}%): ${z.reason}`.slice(0, 300)
+        )}s..${masterEndSec.toFixed(2)}s [${startEdgeQuality}/${endEdgeQuality}] (${Math.round(
+          z.confidence * 100
+        )}%): ${z.reason}`.slice(0, 300)
       );
 
       const lowerReason = z.reason.toLowerCase();
       const isThemeOrMusic =
+        z.spot_type === 'ad-bumper' ||
         lowerReason.includes('theme') ||
         lowerReason.includes('jingle') ||
         lowerReason.includes('music bumper');
@@ -1207,8 +2242,10 @@ async function runStage2AiSweepAndZoom(
             : 'post-roll-ad'
           : 'mid-roll-ad';
 
-      const label =
-        category === 'intro-music'
+      const defaultLabel =
+        z.spot_type === 'ad-bumper'
+          ? 'Ad Break Bumper'
+          : category === 'intro-music'
           ? 'Opening Theme Bumper'
           : category === 'outro-music'
           ? 'Closing Theme / Outro'
@@ -1218,6 +2255,14 @@ async function runStage2AiSweepAndZoom(
           ? 'Post-Roll Ad / Closing CTA'
           : 'Mid-Roll Commercial Break';
 
+      const cleanSponsorLabel = (z.sponsor_or_spot_label || '').trim();
+      const label =
+        cleanSponsorLabel &&
+        cleanSponsorLabel.length >= 2 &&
+        !/^(ad|commercial|spot|unknown)$/i.test(cleanSponsorLabel)
+          ? cleanSponsorLabel.slice(0, 90)
+          : defaultLabel;
+
       rawZoomedAds.push({
         category,
         label,
@@ -1225,10 +2270,16 @@ async function runStage2AiSweepAndZoom(
         endSec: masterEndSec,
         clipStartSec: zoomStartSec,
         clipEndSec: zoomEndSec,
-        startOffsetSec: z.start_offset_sec,
-        endOffsetSec: z.end_offset_sec,
-        firstAdWords: z.first_ad_words,
-        lastAdWords: z.last_ad_words,
+        startOffsetSec: Number((masterStartSec - zoomStartSec).toFixed(2)),
+        endOffsetSec: Number((masterEndSec - zoomStartSec).toFixed(2)),
+        beforeAdWords,
+        firstAdWords,
+        lastAdWords,
+        afterAdWords,
+        startEdgeQuality,
+        endEdgeQuality,
+        startEdgeNote,
+        endEdgeNote,
         confidence: Number(z.confidence.toFixed(2)),
         reason: z.reason,
       });
@@ -1240,34 +2291,219 @@ async function runStage2AiSweepAndZoom(
 
   rawZoomedAds.sort((a, b) => a.startSec - b.startSec);
   const dedupedAiAds: typeof rawZoomedAds = [];
-  for (const item of rawZoomedAds) {
-    const overlapsStage1 = ctx.verifiedAdSegments.some((s1) => {
-      const ov = Math.max(
-        0,
-        Math.min(item.endSec, s1.endTime) -
-          Math.max(item.startSec, s1.startTime)
-      );
-      return (
-        ov >=
-        0.5 * Math.min(item.endSec - item.startSec, s1.endTime - s1.startTime)
-      );
-    });
-    if (overlapsStage1) continue;
-
-    const prev = dedupedAiAds[dedupedAiAds.length - 1];
-    if (prev && item.startSec < prev.endSec - 0.5) {
-      if (item.confidence > prev.confidence) {
-        prev.startSec = Math.min(prev.startSec, item.startSec);
-        prev.endSec = Math.max(prev.endSec, item.endSec);
-        prev.confidence = item.confidence;
-        prev.reason = item.reason;
-        if (item.firstAdWords) prev.firstAdWords = item.firstAdWords;
-        if (item.lastAdWords) prev.lastAdWords = item.lastAdWords;
+  for (const rawItem of rawZoomedAds) {
+    const uncoveredSpans = subtractStage1Spans(
+      rawItem.startSec,
+      rawItem.endSec,
+      1.2
+    );
+    for (const sub of uncoveredSpans) {
+      const item = {
+        ...rawItem,
+        startSec: Number(sub.startSec.toFixed(2)),
+        endSec: Number(sub.endSec.toFixed(2)),
+      };
+      const prev = dedupedAiAds[dedupedAiAds.length - 1];
+      if (prev && item.startSec < prev.endSec - 0.8) {
+        // Genuine overlapping duplicate across chunk seams -> merge
+        if (item.confidence > prev.confidence) {
+          prev.startSec = Math.min(prev.startSec, item.startSec);
+          prev.endSec = Math.max(prev.endSec, item.endSec);
+          prev.confidence = item.confidence;
+          prev.reason = item.reason;
+          if (item.label) prev.label = item.label;
+          if (item.beforeAdWords) prev.beforeAdWords = item.beforeAdWords;
+          if (item.firstAdWords) prev.firstAdWords = item.firstAdWords;
+          if (item.lastAdWords) prev.lastAdWords = item.lastAdWords;
+          if (item.afterAdWords) prev.afterAdWords = item.afterAdWords;
+        } else {
+          prev.endSec = Math.max(prev.endSec, item.endSec);
+          if (item.lastAdWords) prev.lastAdWords = item.lastAdWords;
+          if (item.afterAdWords) prev.afterAdWords = item.afterAdWords;
+          prev.endEdgeQuality = item.endEdgeQuality;
+          prev.endEdgeNote = item.endEdgeNote;
+        }
       } else {
-        prev.endSec = Math.max(prev.endSec, item.endSec);
+        // Preserve back-to-back separated spots cleanly without overlap
+        const adjusted = { ...item };
+        if (prev && adjusted.startSec < prev.endSec) {
+          adjusted.startSec = prev.endSec;
+        }
+        if (adjusted.endSec > adjusted.startSec + 0.8) {
+          dedupedAiAds.push(adjusted);
+        }
       }
-    } else {
-      dedupedAiAds.push({ ...item });
+    }
+  }
+
+  // Same-Episode Acoustic Repeat Check (0 extra AI tokens):
+  // Fingerprint every confirmed Stage 2 ad (>= 8s) and scan the episode's 8kHz PCM buffer
+  // so if the exact same ad aired a second time later/earlier in the episode (and Pass 1
+  // drifted on its timestamp), it is caught automatically before Stage 3 review opens.
+  if (ctx.scanPcmWavBuf && dedupedAiAds.length > 0) {
+    const baseVerifiedAds = [...dedupedAiAds];
+    const tempRepeatSigs: ServerAdSignature[] = [];
+    const sourceAdBySigId = new Map<string, (typeof dedupedAiAds)[number]>();
+
+    baseVerifiedAds.forEach((ad, idx) => {
+      const adDur = ad.endSec - ad.startSec;
+      const isSponsorAd =
+        ad.category === 'pre-roll-ad' ||
+        ad.category === 'mid-roll-ad' ||
+        ad.category === 'post-roll-ad';
+      if (!isSponsorAd || adDur < 8.0 || ad.confidence < 0.8) return;
+      try {
+        const fp = extractServerPcmAcousticFingerprint(
+          ctx.scanPcmWavBuf!,
+          8000,
+          ad.startSec,
+          ad.endSec
+        );
+        const tempSigId = `same-ep-repeat-${idx}`;
+        tempRepeatSigs.push({
+          signatureId: tempSigId,
+          ownerId: job.ownerId,
+          showName: job.showName || 'General Podcasts',
+          label: ad.label,
+          category: ad.category,
+          durationSec: fp.durationSec,
+          fingerprintHash: fp.fingerprintHash,
+          headFingerprint: fp.headFingerprint,
+          tailFingerprint: fp.tailFingerprint,
+          fullFingerprint: fp.fullFingerprint,
+          hitCount: 1,
+          sourceType: 'stage3-auto',
+        });
+        sourceAdBySigId.set(tempSigId, ad);
+      } catch {
+        // ignore fingerprint error on individual clip
+      }
+    });
+
+    if (tempRepeatSigs.length > 0) {
+      const repeatHits = scanEpisodeAgainstSavedSignatures(
+        ctx.scanPcmWavBuf,
+        8000,
+        ctx.totalDurationSec,
+        tempRepeatSigs
+      );
+
+      for (const hit of repeatHits) {
+        const srcAd = sourceAdBySigId.get(hit.signature.signatureId);
+        if (!srcAd) continue;
+        const hitDur = Math.max(1.0, hit.endTime - hit.startTime);
+
+        const overlapsStage1 = ctx.verifiedAdSegments.some(
+          (s1) =>
+            Math.max(
+              0,
+              Math.min(hit.endTime, s1.endTime) -
+                Math.max(hit.startTime, s1.startTime)
+            ) >
+            0.25 * Math.min(hitDur, Math.max(1.0, s1.endTime - s1.startTime))
+        );
+        if (overlapsStage1) continue;
+
+        const overlapsStage2 = dedupedAiAds.some(
+          (a2) =>
+            Math.max(
+              0,
+              Math.min(hit.endTime, a2.endSec) -
+                Math.max(hit.startTime, a2.startSec)
+            ) >
+            0.25 * Math.min(hitDur, Math.max(1.0, a2.endSec - a2.startSec))
+        );
+        if (overlapsStage2) continue;
+
+        const snappedRepeatStart = Number(
+          snapCutBoundaryToMicroSilence(
+            ctx.scanPcmWavBuf,
+            8000,
+            hit.startTime + (hit.seamHeadTrimSec ? hit.seamHeadTrimSec * 0.5 : 0),
+            ctx.totalDurationSec,
+            0.4,
+            'inward-start'
+          ).toFixed(2)
+        );
+        const snappedRepeatEnd = Number(
+          snapCutBoundaryToMicroSilence(
+            ctx.scanPcmWavBuf,
+            8000,
+            hit.endTime - (hit.seamTailTrimSec ? hit.seamTailTrimSec * 0.5 : 0),
+            ctx.totalDurationSec,
+            0.4,
+            'inward-end'
+          ).toFixed(2)
+        );
+        if (snappedRepeatEnd <= snappedRepeatStart + 4.0) continue;
+
+        const repStartClean =
+          snappedRepeatStart <= 0.35 ||
+          hasCleanPauseNear(snappedRepeatStart, 0.45, 0.16);
+        const repEndClean =
+          snappedRepeatEnd >= ctx.totalDurationSec - 0.35 ||
+          hasCleanPauseNear(snappedRepeatEnd, 0.45, 0.16);
+        const repCategory =
+          snappedRepeatStart <= Math.min(180, ctx.totalDurationSec * 0.25)
+            ? 'pre-roll-ad'
+            : snappedRepeatEnd >= ctx.totalDurationSec - 120
+            ? 'post-roll-ad'
+            : 'mid-roll-ad';
+
+        debugMappings.push(
+          `[Stage2 Same-Episode Repeat] spot="${srcAd.label}" matched at ${snappedRepeatStart.toFixed(
+            2
+          )}s..${snappedRepeatEnd.toFixed(2)}s (${Math.round(
+            hit.confidence * 100
+          )}% spectral match to ${srcAd.startSec.toFixed(
+            1
+          )}s..${srcAd.endSec.toFixed(1)}s)`.slice(0, 300)
+        );
+
+        dedupedAiAds.push({
+          category: repCategory,
+          label: srcAd.label,
+          startSec: snappedRepeatStart,
+          endSec: snappedRepeatEnd,
+          clipStartSec: Math.max(0, Number((snappedRepeatStart - 10).toFixed(2))),
+          clipEndSec: Math.min(
+            ctx.totalDurationSec,
+            Number((snappedRepeatEnd + 10).toFixed(2))
+          ),
+          startOffsetSec: Number(
+            (
+              snappedRepeatStart -
+              Math.max(0, Number((snappedRepeatStart - 10).toFixed(2)))
+            ).toFixed(2)
+          ),
+          endOffsetSec: Number(
+            (
+              snappedRepeatEnd -
+              Math.max(0, Number((snappedRepeatStart - 10).toFixed(2)))
+            ).toFixed(2)
+          ),
+          beforeAdWords: '',
+          firstAdWords: srcAd.firstAdWords,
+          lastAdWords: srcAd.lastAdWords,
+          afterAdWords: '',
+          startEdgeQuality: repStartClean ? 'clean-pause' : 'tight-review',
+          endEdgeQuality: repEndClean ? 'clean-pause' : 'tight-review',
+          startEdgeNote: repStartClean
+            ? 'Clean acoustic pause before repeated ad'
+            : 'Same-episode repeat start — verify seam',
+          endEdgeNote: repEndClean
+            ? 'Clean acoustic pause after repeated ad'
+            : 'Same-episode repeat end — verify seam',
+          confidence: Number(hit.confidence.toFixed(2)),
+          reason: `Same-episode acoustic repeat of "${srcAd.label}" (${Math.round(
+            hit.confidence * 100
+          )}% spectral match to ${formatSec(srcAd.startSec)}–${formatSec(
+            srcAd.endSec
+          )} · 0 extra AI tokens)`,
+        });
+      }
+
+      dedupedAiAds.sort((a, b) => a.startSec - b.startSec);
     }
   }
 
@@ -1281,18 +2517,42 @@ async function runStage2AiSweepAndZoom(
   const combinedItems: FinalAdReviewServerItem[] = [];
 
   ctx.verifiedAdSegments.forEach((s1, idx) => {
-    const dur = Number(Math.max(0.5, s1.endTime - s1.startTime).toFixed(1));
+    const startSec = Number(s1.startTime.toFixed(2));
+    const endSec = Number(s1.endTime.toFixed(2));
+    const dur = Number(Math.max(0.5, endSec - startSec).toFixed(1));
+    const sigStartClean =
+      startSec <= 0.35 || hasCleanPauseNear(startSec, 0.45, 0.16);
+    const sigEndClean =
+      endSec >= ctx.totalDurationSec - 0.35 ||
+      hasCleanPauseNear(endSec, 0.45, 0.16);
+
     combinedItems.push({
       itemId: `sig-${idx}-${Math.round(s1.startTime * 10)}`,
       source: 'signature',
       category: s1.category || 'mid-roll-ad',
       label: s1.label.replace(/\s*\[Stage 1 Auto-Match\]$/i, '').trim(),
-      startSec: Number(s1.startTime.toFixed(2)),
-      endSec: Number(s1.endTime.toFixed(2)),
+      startSec,
+      endSec,
       durationSec: dur,
       confidence: s1.confidence ?? 0.9,
       reason: s1.reason,
       signatureId: s1.signatureId,
+      startEdgeQuality: sigStartClean ? 'clean-pause' : 'tight-review',
+      endEdgeQuality: sigEndClean ? 'clean-pause' : 'tight-review',
+      ...(sigStartClean
+        ? {}
+        : {
+            startEdgeNote:
+              'Signature start touches continuous audio — double-check seam',
+          }),
+      ...(sigEndClean
+        ? {}
+        : {
+            endEdgeNote:
+              'Signature end touches continuous audio — double-check seam',
+          }),
+      nearbyStartPauses: getNearbyPauseTimestamps(startSec, 4.0),
+      nearbyEndPauses: getNearbyPauseTimestamps(endSec, 4.0),
     });
   });
 
@@ -1302,6 +2562,17 @@ async function runStage2AiSweepAndZoom(
     const itemId = `ai-${idx}-${Math.round(aiAd.startSec * 10)}-${Date.now().toString(
       36
     )}`;
+
+    applyJobProgressInMemory(job, {
+      phase: 'stage3',
+      percent: 75 + Math.round(((idx + 1) / Math.max(1, dedupedAiAds.length)) * 8),
+      subLabel: `Preparing preview clip ${idx + 1} of ${dedupedAiAds.length}`,
+      detail: `Rendering Stage 3 review audio (${aiAd.label})`,
+      waitingOn: 'FFmpeg',
+      subCurrent: idx + 1,
+      subTotal: dedupedAiAds.length,
+      hitsFound: ctx.verifiedAdSegments.length + dedupedAiAds.length,
+    });
 
     let previewWavPath: string | undefined;
     try {
@@ -1343,8 +2614,16 @@ async function runStage2AiSweepAndZoom(
       durationSec: dur,
       confidence: aiAd.confidence,
       reason: aiAd.reason,
+      ...(aiAd.beforeAdWords ? { beforeAdWords: aiAd.beforeAdWords } : {}),
       ...(aiAd.firstAdWords ? { firstAdWords: aiAd.firstAdWords } : {}),
       ...(aiAd.lastAdWords ? { lastAdWords: aiAd.lastAdWords } : {}),
+      ...(aiAd.afterAdWords ? { afterAdWords: aiAd.afterAdWords } : {}),
+      startEdgeQuality: aiAd.startEdgeQuality,
+      endEdgeQuality: aiAd.endEdgeQuality,
+      ...(aiAd.startEdgeNote ? { startEdgeNote: aiAd.startEdgeNote } : {}),
+      ...(aiAd.endEdgeNote ? { endEdgeNote: aiAd.endEdgeNote } : {}),
+      nearbyStartPauses: getNearbyPauseTimestamps(aiAd.startSec, 4.0),
+      nearbyEndPauses: getNearbyPauseTimestamps(aiAd.endSec, 4.0),
       clipStartSec: aiAd.clipStartSec,
       clipEndSec: aiAd.clipEndSec,
       startOffsetSec: aiAd.startOffsetSec,
@@ -1354,24 +2633,74 @@ async function runStage2AiSweepAndZoom(
   }
 
   combinedItems.sort((a, b) => a.startSec - b.startSec);
+  // Flag back-to-back spots within 1.5s of each other & clear false tight warnings on internal ad-to-ad seams
+  for (let i = 0; i < combinedItems.length - 1; i++) {
+    const curr = combinedItems[i];
+    const next = combinedItems[i + 1];
+    if (next.startSec - curr.endSec <= 1.5) {
+      curr.isBackToBackSpot = true;
+      next.isBackToBackSpot = true;
+      if (
+        curr.endEdgeQuality === 'tight-review' &&
+        curr.source === 'signature'
+      ) {
+        curr.endEdgeQuality = 'clean-pause';
+        curr.endEdgeNote = 'Back-to-back ad seam (renders gapless)';
+      }
+      if (
+        next.startEdgeQuality === 'tight-review' &&
+        next.source === 'signature'
+      ) {
+        next.startEdgeQuality = 'clean-pause';
+        next.startEdgeNote = 'Back-to-back ad seam (renders gapless)';
+      }
+    }
+  }
+
   ctx.stage3AdReviewItems = combinedItems;
   ctx.lastTouchedMs = Date.now();
+
+  const tightEdgeItemsCount = combinedItems.filter(
+    (it) =>
+      it.startEdgeQuality === 'tight-review' ||
+      it.endEdgeQuality === 'tight-review'
+  ).length;
 
   if (combinedItems.length > 0) {
     retainedForPause = true;
     pendingJobsMap.set(job.jobId, ctx);
-    await updateProgress({
-      status: 'awaiting_ad_review',
-      candidateClipsCount: scannedClipsCount,
-      candidateDurationSec: totalScannedSec,
-      adReviewPendingCount: combinedItems.length,
-      approvalRequired: true,
-      pendingApprovalCount: combinedItems.length,
-      ...(debugMappings.length > 0
-        ? { stage3WindowMappings: debugMappings.slice(0, 50) }
-        : {}),
-      stage: `Review Flagged Ads · Confirm & trim ${combinedItems.length} flagged ad(s) (${ctx.verifiedAdSegments.length} Stage 1 signature, ${dedupedAiAds.length} Stage 2 AI)`,
-    });
+    await updateProgress(
+      {
+        status: 'awaiting_ad_review',
+        candidateClipsCount: scannedClipsCount,
+        candidateDurationSec: totalScannedSec,
+        adReviewPendingCount: combinedItems.length,
+        approvalRequired: true,
+        pendingApprovalCount: combinedItems.length,
+        ...(debugMappings.length > 0
+          ? { stage3WindowMappings: debugMappings.slice(0, 50) }
+          : {}),
+        stage: `Review Flagged Ads · Confirm & trim ${combinedItems.length} flagged ad(s) (${ctx.verifiedAdSegments.length} Stage 1 signature, ${dedupedAiAds.length} Stage 2 AI${
+          tightEdgeItemsCount > 0
+            ? ` · ${tightEdgeItemsCount} tight edge(s) flagged`
+            : ''
+        })`,
+      },
+      {
+        phase: 'stage3',
+        percent: 84,
+        subLabel: `Ready for Ad Review (${combinedItems.length} flagged ad(s))`,
+        detail: `${ctx.verifiedAdSegments.length} Stage 1 · ${dedupedAiAds.length} Stage 2 AI${
+          tightEdgeItemsCount > 0
+            ? ` · ${tightEdgeItemsCount} tight edge(s)`
+            : ''
+        }`,
+        waitingOn: 'Your Review',
+        subCurrent: combinedItems.length,
+        subTotal: combinedItems.length,
+        hitsFound: combinedItems.length,
+      }
+    );
     return { retainedForPause: true };
   }
 
@@ -1410,10 +2739,15 @@ async function runFourStagePipelineWorker(params: {
   let retainTmpForPause = false;
 
   const updateProgress = async (
-    patch: Partial<ServerPipelineJobState>
+    patch: Partial<ServerPipelineJobState>,
+    progressPatch?: Partial<JobLiveProgress> & { phase: PipelinePhaseKey }
   ): Promise<void> => {
     Object.assign(job, patch);
-    pipelineJobsMap.set(job.jobId, { ...job });
+    if (progressPatch) {
+      applyJobProgressInMemory(job, progressPatch);
+    } else {
+      pipelineJobsMap.set(job.jobId, { ...job });
+    }
     await syncJobToFirestoreRest(job, firebaseIdToken);
   };
 
@@ -1424,10 +2758,20 @@ async function runFourStagePipelineWorker(params: {
     let showNameNeedsIntroFallback = false;
 
     if (job.inputType === 'url') {
-      await updateProgress({
-        status: 'running',
-        stage: 'Resolving podcast URL & inspecting redirects',
-      });
+      await updateProgress(
+        {
+          status: 'running',
+          stage: 'Resolving podcast URL & inspecting redirects',
+        },
+        {
+          phase: 'ingest',
+          percent: 4,
+          subLabel: 'Downloading episode from podcast URL',
+          detail: 'Following redirects & fetching audio stream',
+          waitingOn: 'Podcast Host',
+          hitsFound: 0,
+        }
+      );
 
       const resolved = await resolveAndFetchPodcastAudioFromUrl(
         job.sourceUrl,
@@ -1442,15 +2786,26 @@ async function runFourStagePipelineWorker(params: {
       tmpFilesToClean.push(tmpInputPath);
       await fs.promises.writeFile(tmpInputPath, audioBuffer);
 
-      await updateProgress({
-        status: 'running',
-        stage: 'Extracting podcast metadata (embedded tags & directory lookup)',
-      });
+      await updateProgress(
+        {
+          status: 'running',
+          stage: 'Extracting podcast metadata (embedded tags & directory lookup)',
+        },
+        {
+          phase: 'ingest',
+          percent: 9,
+          subLabel: 'Inspecting embedded tags & podcast directory',
+          detail: `Downloaded ${(audioBuffer.length / (1024 * 1024)).toFixed(1)} MB · Resolving show & network`,
+          waitingOn: 'Metadata Lookup',
+          hitsFound: 0,
+        }
+      );
 
       const waterfall = await runPodcastMetadataWaterfallSteps1To3({
         tmpFilePath: tmpInputPath,
         sourceUrl: job.sourceUrl,
         finalAudioUrl: resolved.resolvedAudioUrl,
+        sourceHostnames: resolved.sourceHostnames,
         contentDispositionFilename: resolved.contentDispositionFilename,
         initialFileName: resolved.fileName,
         initialShowName: resolved.showName,
@@ -1475,18 +2830,41 @@ async function runFourStagePipelineWorker(params: {
         ? job.episodeTitle
         : waterfall.episodeTitle;
 
-      await updateProgress({
-        status: 'running',
-        stage: 'Downloaded audio & resolved podcast metadata',
-        showName: resolvedEffectiveShow,
-        episodeTitle: resolvedEffectiveEpisode,
-        originalFileName: resolved.fileName,
-      });
+      await updateProgress(
+        {
+          status: 'running',
+          stage: 'Downloaded audio & resolved podcast metadata',
+          showName: resolvedEffectiveShow,
+          networkName: waterfall.networkName,
+          episodeTitle: resolvedEffectiveEpisode,
+          originalFileName: resolved.fileName,
+        },
+        {
+          phase: 'ingest',
+          percent: 11,
+          subLabel: `Resolved "${resolvedEffectiveShow}"`,
+          detail: waterfall.networkName
+            ? `Network: ${waterfall.networkName} · Preparing Drive folders`
+            : 'Preparing Drive workspace & canonical audio decode',
+          waitingOn: 'Google Drive',
+          hitsFound: 0,
+        }
+      );
     } else {
-      await updateProgress({
-        status: 'running',
-        stage: 'Downloading audio from Google Drive',
-      });
+      await updateProgress(
+        {
+          status: 'running',
+          stage: 'Downloading audio from Google Drive',
+        },
+        {
+          phase: 'ingest',
+          percent: 5,
+          subLabel: 'Downloading source audio from Google Drive',
+          detail: job.originalFileName || job.episodeTitle,
+          waitingOn: 'Google Drive',
+          hitsFound: 0,
+        }
+      );
 
       if (!job.showName && job.episodeTitle.includes(' - ')) {
         const parts = job.episodeTitle.split(' - ');
@@ -1520,13 +2898,20 @@ async function runFourStagePipelineWorker(params: {
       tmpFilesToClean.push(tmpInputPath);
       await fs.promises.writeFile(tmpInputPath, audioBuffer);
 
+      const tags = await extractEmbeddedAudioTagsWithFfprobe(tmpInputPath);
       if (!job.hasCustomShowName && isUnresolvedOrGenericShowName(job.showName)) {
-        const tags = await extractEmbeddedAudioTagsWithFfprobe(tmpInputPath);
         if (tags.showName) job.showName = tags.showName;
         if (!job.hasCustomEpisodeTitle && tags.episodeTitle) {
           job.episodeTitle = tags.episodeTitle;
         }
         showNameNeedsIntroFallback = isUnresolvedOrGenericShowName(job.showName);
+      }
+      const inferredDriveNetwork = inferPodcastNetworkName({
+        publisherTag: tags.publisherTag,
+        showName: job.showName,
+      });
+      if (inferredDriveNetwork) {
+        job.networkName = inferredDriveNetwork;
       }
     }
 
@@ -1566,6 +2951,14 @@ async function runFourStagePipelineWorker(params: {
 
     // Decode source audio ONCE into a canonical zero-PTS PCM WAV master on /tmp so
     // Pass 1, Pass 2, Stage 3 Previews, and Stage 4 Cuts are 100% sample-aligned.
+    applyJobProgressInMemory(job, {
+      phase: 'ingest',
+      percent: 12,
+      subLabel: 'Decoding canonical 44.1kHz master WAV',
+      detail: 'Sample-aligning audio timeline locally with FFmpeg',
+      waitingOn: 'FFmpeg',
+      hitsFound: 0,
+    });
     const tmpMasterWavPath = `${safePrefix}_master.wav`;
     tmpFilesToClean.push(tmpMasterWavPath);
     try {
@@ -1579,13 +2972,15 @@ async function runFourStagePipelineWorker(params: {
           '-i',
           tmpInputPath,
           '-vn',
+          '-ar',
+          '44100',
           '-c:a',
           'pcm_s16le',
           '-rf64',
           'auto',
           tmpMasterWavPath,
         ],
-        { timeout: 120000 }
+        { timeout: 240000 }
       );
       if (fs.existsSync(tmpMasterWavPath)) {
         const masterStat = await fs.promises.stat(tmpMasterWavPath);
@@ -1609,10 +3004,20 @@ async function runFourStagePipelineWorker(params: {
     // =========================================================================
     // STAGE 1 (0 AI Tokens): Saved Ad Signatures Scan
     // =========================================================================
-    await updateProgress({
-      originalDurationSec: totalDurationSec,
-      stage: `Stage 1 (Saved Signatures · 0 AI Tokens): Scanning episode against learned Ad Signatures (${job.showName})`,
-    });
+    await updateProgress(
+      {
+        originalDurationSec: totalDurationSec,
+        stage: `Stage 1 (Saved Signatures · 0 AI Tokens): Scanning episode against learned Ad Signatures (${job.showName})`,
+      },
+      {
+        phase: 'stage1',
+        percent: 15,
+        subLabel: 'Building 8kHz acoustic scan buffer',
+        detail: `Episode duration: ${formatSec(totalDurationSec)}`,
+        waitingOn: 'FFmpeg',
+        hitsFound: 0,
+      }
+    );
 
     const SCAN_SAMPLE_RATE = 8000;
     const tmpScanWavPath = `${safePrefix}_scan_8k.wav`;
@@ -1634,20 +3039,81 @@ async function runFourStagePipelineWorker(params: {
           String(SCAN_SAMPLE_RATE),
           tmpScanWavPath,
         ],
-        { timeout: 35000 }
+        { timeout: 150000 }
       );
       if (fs.existsSync(tmpScanWavPath)) {
         scanPcmWavBuf = await fs.promises.readFile(tmpScanWavPath);
       }
     } catch (scanConvErr) {
-      console.warn('Stage 1 8kHz PCM conversion fallback:', scanConvErr);
+      console.error('Stage 1 8kHz PCM conversion failed:', scanConvErr);
     }
+
+    applyJobProgressInMemory(job, {
+      phase: 'stage1',
+      percent: 16,
+      subLabel: 'Loading saved Ad Signatures',
+      detail: 'Ordering Same-Show → Same-Network → Global',
+      waitingOn: 'Firestore',
+      hitsFound: 0,
+    });
 
     const savedSignatures = await fetchUserAdSignaturesRest(
       job.ownerId,
       firebaseIdToken,
-      showNameNeedsIntroFallback ? '' : job.showName || ''
+      showNameNeedsIntroFallback ? '' : job.showName || '',
+      job.networkName || ''
     );
+
+    const sameShowSigCount = savedSignatures.filter(
+      (s) => s.matchTier === 'same-show'
+    ).length;
+    const sameNetworkSigCount = savedSignatures.filter(
+      (s) => s.matchTier === 'same-network'
+    ).length;
+    const globalSigCount =
+      savedSignatures.length - sameShowSigCount - sameNetworkSigCount;
+
+    const tierBreakdownLabel = `${sameShowSigCount} Same-Show · ${sameNetworkSigCount} ${
+      job.networkName || 'Network'
+    } · ${globalSigCount} Global`;
+
+    if (savedSignatures.length > 0 && !scanPcmWavBuf) {
+      console.warn(
+        `[Stage 1] Skipping ${savedSignatures.length} signature(s) for ${job.jobId}: 8kHz PCM scan buffer could not be created.`
+      );
+      await updateProgress(
+        {
+          stage:
+            'Stage 1 warning: 8kHz scan audio unavailable — continuing to Stage 2 AI scan',
+        },
+        {
+          phase: 'stage1',
+          percent: 26,
+          subLabel: '8kHz scan buffer failed — Stage 1 skipped',
+          detail: `${savedSignatures.length} signature(s) could not be scanned locally`,
+          waitingOn: 'FFmpeg',
+          hitsFound: 0,
+        }
+      );
+    } else if (savedSignatures.length > 0) {
+      await updateProgress(
+        {
+          stage: `Stage 1 (Saved Signatures · 0 AI Tokens): Checking ${sameShowSigCount} Same-Show → ${sameNetworkSigCount} ${
+            job.networkName ? `${job.networkName} Network` : 'Same-Network'
+          } → ${globalSigCount} Global signature(s)`,
+        },
+        {
+          phase: 'stage1',
+          percent: 17,
+          subLabel: `Scanning 0 / ${savedSignatures.length} signature(s)`,
+          detail: tierBreakdownLabel,
+          waitingOn: 'Local Matcher',
+          subCurrent: 0,
+          subTotal: savedSignatures.length,
+          hitsFound: 0,
+        }
+      );
+    }
 
     const verifiedAdSegments: PendingJobContext['verifiedAdSegments'] = [];
     let stage1MatchedCount = 0;
@@ -1657,27 +3123,87 @@ async function runFourStagePipelineWorker(params: {
         scanPcmWavBuf,
         SCAN_SAMPLE_RATE,
         totalDurationSec,
-        savedSignatures
+        savedSignatures,
+        ({ checked, total, matchedCount }) => {
+          applyJobProgressInMemory(job, {
+            phase: 'stage1',
+            percent: 17 + Math.round((checked / Math.max(1, total)) * 10),
+            subLabel: `Scanning ${checked} / ${total} signature(s)`,
+            detail: `${tierBreakdownLabel} · ${matchedCount} match(es)`,
+            waitingOn: 'Local Matcher',
+            subCurrent: checked,
+            subTotal: total,
+            hitsFound: matchedCount,
+          });
+        }
       );
 
       for (const m of stage1Matches) {
         stage1MatchedCount++;
+        const tierDesc =
+          m.signature.matchTier === 'same-show'
+            ? 'Same Show'
+            : m.signature.matchTier === 'same-network'
+            ? `Same Network: ${m.signature.networkName || job.networkName || 'Network'}`
+            : 'Global';
+
+        let snappedStart = m.startTime;
+        let snappedEnd = m.endTime;
+        if (m.seamHeadTrimSec && m.seamHeadTrimSec > 0) {
+          snappedStart = snapCutBoundaryToMicroSilence(
+            scanPcmWavBuf,
+            SCAN_SAMPLE_RATE,
+            m.startTime + m.seamHeadTrimSec * 0.5,
+            totalDurationSec,
+            Math.max(0.35, m.seamHeadTrimSec * 0.7),
+            'inward-start'
+          );
+        }
+        if (m.seamTailTrimSec && m.seamTailTrimSec > 0) {
+          snappedEnd = snapCutBoundaryToMicroSilence(
+            scanPcmWavBuf,
+            SCAN_SAMPLE_RATE,
+            m.endTime - m.seamTailTrimSec * 0.5,
+            totalDurationSec,
+            Math.max(0.35, m.seamTailTrimSec * 0.7),
+            'inward-end'
+          );
+        }
+        if (snappedEnd <= snappedStart + 2.0) {
+          snappedStart = m.startTime;
+          snappedEnd = m.endTime;
+        }
+
+        const usedSeamAlign = Boolean(
+          (m.seamHeadTrimSec && m.seamHeadTrimSec > 0) ||
+            (m.seamTailTrimSec && m.seamTailTrimSec > 0)
+        );
+
         verifiedAdSegments.push({
           category: m.signature.category || 'mid-roll-ad',
           label: `${m.signature.label} [Stage 1 Auto-Match]`,
-          startTime: m.startTime,
-          endTime: m.endTime,
+          startTime: Number(snappedStart.toFixed(2)),
+          endTime: Number(snappedEnd.toFixed(2)),
           signatureId: m.signature.signatureId,
           confidence: m.confidence,
-          reason: `Stage 1 Saved Signature Match (${Math.round(
+          reason: `Stage 1 ${tierDesc} Signature Match (${Math.round(
             m.confidence * 100
-          )}% similarity · Show: ${m.signature.showName})`,
+          )}% similarity${
+            usedSeamAlign ? ' · back-to-back seam aligned' : ''
+          } · Show: ${m.signature.showName})`,
         });
+
+        const sigForHitIncrement =
+          m.signature.matchTier === 'same-show' &&
+          job.networkName &&
+          !m.signature.networkName
+            ? { ...m.signature, networkName: job.networkName }
+            : m.signature;
 
         await incrementAdSignatureHitCountRest(
           job.ownerId,
           firebaseIdToken,
-          m.signature
+          sigForHitIncrement
         );
       }
     }
@@ -1702,33 +3228,52 @@ async function runFourStagePipelineWorker(params: {
       driveHierarchy,
       driveHierarchyCreated,
       showNameNeedsIntroFallback,
+      networkName: job.networkName,
       verifiedAdSegments,
       candidateClipsCount: 0,
       candidateDurationSec: 0,
       stage1MatchedCount,
       learnedSignaturesCount: 0,
+      aiModelMode: job.aiModelMode || 'balanced',
     };
 
-    await updateProgress({
-      stage1MatchedCount,
-      stage:
-        stage1MatchedCount > 0
-          ? `Stage 2 (AI Detection): ${stage1MatchedCount} saved ad(s) matched in Stage 1 · Scanning remaining audio for new ads`
-          : 'Stage 2 (AI Detection): Scanning episode for new ads',
-    });
+    await updateProgress(
+      {
+        stage1MatchedCount,
+        stage:
+          stage1MatchedCount > 0
+            ? `Stage 2 (AI Detection): ${stage1MatchedCount} saved ad(s) matched in Stage 1 · Scanning remaining audio for new ads`
+            : 'Stage 2 (AI Detection): Scanning episode for new ads',
+      },
+      {
+        phase: 'stage2',
+        percent: 28,
+        subLabel:
+          stage1MatchedCount > 0
+            ? `Stage 1 matched ${stage1MatchedCount} ad(s) · Starting Stage 2`
+            : 'Starting Stage 2 AI ad detection',
+        detail: 'Preparing silence-aligned scan chunks',
+        waitingOn: 'FFmpeg',
+        hitsFound: stage1MatchedCount,
+      }
+    );
 
     const stage2Outcome = await runStage2AiSweepAndZoom(jobCtx);
     if (stage2Outcome.retainedForPause) {
       retainTmpForPause = true;
     }
   } catch (err: unknown) {
-    console.error(`4-Stage Pipeline error for job ${job.jobId}:`, err);
-    const errMsg =
+    const rawErrMsg =
       err instanceof Error
         ? err.message
         : 'Unexpected error during 4-stage ad-stripping pipeline.';
+    const errMsg = formatGeminiPipelineErrorForUi(rawErrMsg);
+    const highDemand = isGeminiHighDemandError(rawErrMsg);
 
     if (jobCtx && fs.existsSync(jobCtx.tmpInputPath)) {
+      console.info(
+        `4-Stage Pipeline paused cleanly for job ${job.jobId} (AI Recovery ready): ${errMsg}`
+      );
       if (!jobCtx.driveHierarchy.showFolderId) {
         try {
           jobCtx.driveHierarchy = await ensureNestedDriveWorkspaceHierarchy(
@@ -1748,20 +3293,39 @@ async function runFourStagePipelineWorker(params: {
       retainTmpForPause = true;
       jobCtx.lastTouchedMs = Date.now();
       pendingJobsMap.set(job.jobId, jobCtx);
-      await updateProgress({
-        status: 'running',
-        adReviewPendingCount: 0,
-        recoveryAvailable: true,
-        stage: `AI Recovery Required · Pipeline paused (${jobCtx.verifiedAdSegments.length} confirmed)`,
-        errorMessage: errMsg.slice(0, 1000),
-      });
+      await updateProgress(
+        {
+          status: 'running',
+          adReviewPendingCount: 0,
+          recoveryAvailable: true,
+          isHighDemandError: highDemand,
+          retryScheduledAt: undefined,
+          stage: highDemand
+            ? `AI Quota / High Demand · Paused (${jobCtx.verifiedAdSegments.length} confirmed) — Retry Later or Check Billing`
+            : `AI Recovery Required · Pipeline paused (${jobCtx.verifiedAdSegments.length} confirmed)`,
+          errorMessage: errMsg,
+        },
+        {
+          phase: job.progress?.phase || 'stage2',
+          percent: job.progress?.percent ?? 40,
+          subLabel: highDemand
+            ? 'Paused due to Gemini quota / high demand'
+            : 'Paused · AI recovery ready',
+          detail: `${jobCtx.verifiedAdSegments.length} confirmed ad(s) kept · Chunks & audio cached`,
+          waitingOn: 'Retry / Recovery',
+          hitsFound: jobCtx.verifiedAdSegments.length,
+        }
+      );
     } else {
+      console.error(`4-Stage Pipeline error for job ${job.jobId}:`, err);
       await updateProgress({
         status: 'failed',
         adReviewPendingCount: 0,
         recoveryAvailable: false,
+        isHighDemandError: highDemand,
+        retryScheduledAt: undefined,
         stage: `Failed: ${errMsg}`.slice(0, 500),
-        errorMessage: errMsg.slice(0, 1000),
+        errorMessage: errMsg,
       });
     }
   } finally {
@@ -1771,8 +3335,157 @@ async function runFourStagePipelineWorker(params: {
   }
 }
 
+/**
+ * Resumes Stage 2 AI ad detection directly on a paused PendingJobContext
+ * using the already-downloaded & decoded master audio and Stage 1 hits.
+ */
+async function resumeStage2AiForPendingJob(jobId: string): Promise<void> {
+  cancelScheduledRetryTimer(jobId);
+  const ctx = pendingJobsMap.get(jobId);
+  if (!ctx) return;
+
+  const { job } = ctx;
+  const updateProgress = async (
+    patch: Partial<ServerPipelineJobState>,
+    progressPatch?: Partial<JobLiveProgress> & { phase: PipelinePhaseKey }
+  ): Promise<void> => {
+    Object.assign(job, patch);
+    if (progressPatch) {
+      applyJobProgressInMemory(job, progressPatch);
+    } else {
+      pipelineJobsMap.set(job.jobId, { ...job });
+    }
+    await syncJobToFirestoreRest(job, ctx.firebaseIdToken);
+  };
+
+  if (!fs.existsSync(ctx.tmpInputPath)) {
+    pendingJobsMap.delete(jobId);
+    await updateProgress({
+      status: 'failed',
+      recoveryAvailable: false,
+      retryScheduledAt: undefined,
+      stage: 'Failed: Cached episode audio expired — please tap Re-Run',
+      errorMessage:
+        'Cached episode audio on the server expired before retry. Tap Re-Run to process fresh.',
+    });
+    return;
+  }
+
+  const attemptNum = (job.retryAttemptCount || 0) + 1;
+  ctx.lastTouchedMs = Date.now();
+  await updateProgress(
+    {
+      status: 'running',
+      recoveryAvailable: false,
+      retryScheduledAt: undefined,
+      retryAttemptCount: attemptNum,
+      errorMessage: undefined,
+      stage: `Retrying Stage 2 AI Detection (Attempt #${attemptNum}) using cached episode audio...`,
+    },
+    {
+      phase: 'stage2',
+      percent: 28,
+      subLabel: `Retrying Stage 2 (Attempt #${attemptNum})`,
+      detail: 'Using cached master audio on server',
+      waitingOn: 'FFmpeg',
+      hitsFound: ctx.verifiedAdSegments.length,
+    }
+  );
+
+  let retainedForPause = false;
+  try {
+    const stage2Outcome = await runStage2AiSweepAndZoom(ctx);
+    retainedForPause = stage2Outcome.retainedForPause;
+    if (!retainedForPause) {
+      pendingJobsMap.delete(jobId);
+      await cleanupTmpFilesList(ctx.tmpFilesToClean);
+    } else {
+      ctx.lastTouchedMs = Date.now();
+    }
+  } catch (err: unknown) {
+    const rawErrMsg =
+      err instanceof Error
+        ? err.message
+        : 'Unexpected error while retrying Stage 2 AI detection.';
+    const errMsg = formatGeminiPipelineErrorForUi(rawErrMsg);
+    const highDemand = isGeminiHighDemandError(rawErrMsg);
+
+    if (fs.existsSync(ctx.tmpInputPath)) {
+      console.info(
+        `Stage 2 AI retry #${attemptNum} paused cleanly for ${jobId}: ${errMsg}`
+      );
+      ctx.lastTouchedMs = Date.now();
+      pendingJobsMap.set(jobId, ctx);
+      await updateProgress(
+        {
+          status: 'running',
+          adReviewPendingCount: 0,
+          recoveryAvailable: true,
+          isHighDemandError: highDemand,
+          retryScheduledAt: undefined,
+          stage: highDemand
+            ? `AI Quota / High Demand · Paused after Retry #${attemptNum} — Retry Later or Check Billing`
+            : `AI Recovery Required · Retry #${attemptNum} paused`,
+          errorMessage: errMsg,
+        },
+        {
+          phase: job.progress?.phase || 'stage2',
+          percent: job.progress?.percent ?? 40,
+          subLabel: highDemand
+            ? `Paused after Retry #${attemptNum} (quota / high demand)`
+            : `Paused after Retry #${attemptNum}`,
+          detail: `${ctx.verifiedAdSegments.length} confirmed ad(s) kept · Chunks & audio cached`,
+          waitingOn: 'Retry / Recovery',
+          hitsFound: ctx.verifiedAdSegments.length,
+        }
+      );
+    } else {
+      console.error(`Stage 2 AI retry #${attemptNum} error for ${jobId}:`, err);
+      pendingJobsMap.delete(jobId);
+      await updateProgress({
+        status: 'failed',
+        adReviewPendingCount: 0,
+        recoveryAvailable: false,
+        isHighDemandError: highDemand,
+        retryScheduledAt: undefined,
+        stage: `Failed: ${errMsg}`.slice(0, 500),
+        errorMessage: errMsg,
+      });
+      await cleanupTmpFilesList(ctx.tmpFilesToClean);
+    }
+  }
+}
+
 export function registerPipelineRoutes(app: Express): void {
   startTmpFileSweeper();
+
+  // Inspect a podcast RSS/Atom feed (or Apple Podcasts/webpage feed link) and list playable episodes
+  app.post('/api/rss/inspect', async (req, res) => {
+    try {
+      const { url } = req.body as { url?: string };
+      const trimmed = typeof url === 'string' ? url.trim() : '';
+      if (!trimmed) {
+        return res
+          .status(400)
+          .json({ error: 'Please provide an RSS feed URL to inspect.' });
+      }
+      const feed = await inspectPodcastRssFeed(trimmed);
+      return res.json({ ok: true, feed });
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Could not inspect that RSS feed URL.';
+      const status =
+        msg.includes('Only http://') ||
+        msg.includes('Blocked private') ||
+        msg.includes('Invalid URL') ||
+        msg.includes('points directly to a single audio')
+          ? 400
+          : 502;
+      return res.status(status).json({ error: msg });
+    }
+  });
 
   // Start the 4-Stage Asynchronous Server-Side Pipeline (URL Resolver OR Google Drive File)
   app.post('/api/pipeline/start', async (req, res) => {
@@ -1800,6 +3513,8 @@ export function registerPipelineRoutes(app: Express): void {
         saveOriginalToDrive = false,
         targetFolderId = 'root',
         outputFolderName = 'PodCut Studio Library',
+        delayMinutes = 0,
+        aiModelMode: rawAiModelMode,
       } = req.body as {
         jobId?: string;
         ownerId?: string;
@@ -1814,7 +3529,15 @@ export function registerPipelineRoutes(app: Express): void {
         saveOriginalToDrive?: boolean;
         targetFolderId?: string;
         outputFolderName?: string;
+        delayMinutes?: number;
+        aiModelMode?: AiModelMode;
       };
+      const aiModelMode: AiModelMode =
+        rawAiModelMode === 'groq'
+          ? 'groq'
+          : rawAiModelMode === 'flash-lite'
+          ? 'flash-lite'
+          : 'balanced';
 
       if (inputType === 'url' && !sourceUrl.trim()) {
         return res
@@ -1831,8 +3554,17 @@ export function registerPipelineRoutes(app: Express): void {
         .replace(/[^a-zA-Z0-9_-]/g, '')
         .slice(0, 128);
 
+      const safeDelayMin =
+        typeof delayMinutes === 'number' && Number.isFinite(delayMinutes)
+          ? Math.max(0, Math.min(180, Math.round(delayMinutes)))
+          : 0;
+      const scheduledAtMs =
+        safeDelayMin > 0 ? Date.now() + safeDelayMin * 60_000 : undefined;
+
       const initialStage =
-        inputType === 'url'
+        safeDelayMin > 0
+          ? `Scheduled Retry · Starting in ${safeDelayMin} min`
+          : inputType === 'url'
           ? 'Resolving podcast URL'
           : 'Queued for Google Drive download';
 
@@ -1858,6 +3590,22 @@ export function registerPipelineRoutes(app: Express): void {
           : {}),
         status: 'queued',
         stage: initialStage,
+        progress: {
+          phase: 'ingest',
+          percent: safeDelayMin > 0 ? 0 : 2,
+          subLabel:
+            safeDelayMin > 0
+              ? `Scheduled to start in ${safeDelayMin} min`
+              : initialStage,
+          detail:
+            inputType === 'url'
+              ? 'Waiting to resolve podcast URL'
+              : 'Waiting to download from Google Drive',
+          waitingOn: safeDelayMin > 0 ? 'Schedule Timer' : 'Server Queue',
+          hitsFound: 0,
+          jobStartedAt: Date.now(),
+          phaseStartedAt: Date.now(),
+        },
         episodeTitle: (
           explicitEpisodeTitle ||
           episodeTitle ||
@@ -1867,17 +3615,58 @@ export function registerPipelineRoutes(app: Express): void {
         ...(explicitEpisodeTitle ? { hasCustomEpisodeTitle: true } : {}),
         ...(originalFileName ? { originalFileName } : {}),
         saveOriginalToDrive: Boolean(saveOriginalToDrive),
+        aiModelMode,
+        ...(scheduledAtMs ? { retryScheduledAt: scheduledAtMs } : {}),
       };
 
       pipelineJobsMap.set(jobId, newJob);
 
-      void runFourStagePipelineWorker({
-        job: newJob,
-        accessToken,
-        firebaseIdToken,
-        targetFolderId: targetFolderId || 'root',
-        outputFolderName: outputFolderName.trim() || 'PodCut Studio Library',
-      });
+      const launchWorker = () => {
+        cancelScheduledRetryTimer(jobId);
+        scheduledStartCallbacksMap.delete(jobId);
+        const curJob = pipelineJobsMap.get(jobId) || newJob;
+        if (curJob.status === 'cancelled') return;
+        curJob.retryScheduledAt = undefined;
+        curJob.stage =
+          inputType === 'url'
+            ? 'Resolving podcast URL'
+            : 'Queued for Google Drive download';
+        applyJobProgressInMemory(curJob, {
+          phase: 'ingest',
+          percent: 3,
+          subLabel: curJob.stage,
+          detail: 'Starting pipeline worker',
+          waitingOn: inputType === 'url' ? 'Podcast Host' : 'Google Drive',
+          jobStartedAt: Date.now(),
+        });
+        void runFourStagePipelineWorker({
+          job: curJob,
+          accessToken,
+          firebaseIdToken,
+          targetFolderId: targetFolderId || 'root',
+          outputFolderName: outputFolderName.trim() || 'PodCut Studio Library',
+        });
+      };
+
+      if (safeDelayMin > 0) {
+        if (ownerId && firebaseIdToken) {
+          void fetchUserAdSignaturesRest(
+            ownerId,
+            firebaseIdToken,
+            explicitShowName || '',
+            ''
+          ).catch(() => {});
+        }
+        scheduledStartCallbacksMap.set(jobId, launchWorker);
+        const timer = setTimeout(() => {
+          launchWorker();
+        }, safeDelayMin * 60_000);
+        timer.unref();
+        scheduledRetryTimersMap.set(jobId, timer);
+        void syncJobToFirestoreRest(newJob, firebaseIdToken);
+      } else {
+        launchWorker();
+      }
 
       return res.json({ jobId, job: newJob });
     } catch (err: unknown) {
@@ -1938,41 +3727,94 @@ export function registerPipelineRoutes(app: Express): void {
         Math.max(0.5, Number((endSec - startSec).toFixed(2)))
       );
 
-      const matchingCached = (ctx.stage3AdReviewItems || []).find(
-        (item) =>
-          item.previewWavPath &&
-          fs.existsSync(item.previewWavPath) &&
-          Math.abs(item.startSec - startSec) < 0.05 &&
-          Math.abs(item.endSec - endSec) < 0.05
-      );
+      const rawCutAt =
+        req.query.cutAt !== undefined ? Number(req.query.cutAt) : NaN;
+      const hasCutPip =
+        Number.isFinite(rawCutAt) &&
+        rawCutAt > startSec + 0.15 &&
+        rawCutAt < endSec - 0.15;
+
+      const matchingCached = !hasCutPip
+        ? (ctx.stage3AdReviewItems || []).find(
+            (item) =>
+              item.previewWavPath &&
+              fs.existsSync(item.previewWavPath) &&
+              Math.abs(item.startSec - startSec) < 0.01 &&
+              Math.abs(item.endSec - endSec) < 0.01
+          )
+        : undefined;
 
       let wavPath = matchingCached?.previewWavPath;
       if (!wavPath || !fs.existsSync(wavPath)) {
+        const pipSuffix = hasCutPip
+          ? `_pip_${Math.round(rawCutAt * 1000)}`
+          : '';
         const previewPath = `${ctx.safePrefix}_master_prev_${Math.round(
-          startSec * 10
-        )}_${Math.round(endSec * 10)}.wav`;
+          startSec * 1000
+        )}_${Math.round(endSec * 1000)}${pipSuffix}.wav`;
         ctx.tmpFilesToClean.push(previewPath);
-        await execFileAsync(
-          'ffmpeg',
-          [
-            '-y',
-            '-hide_banner',
-            '-loglevel',
-            'error',
-            '-ss',
-            String(startSec),
-            '-t',
-            String(dur),
-            '-i',
-            ctx.tmpInputPath,
-            '-ac',
-            '1',
-            '-ar',
-            '16000',
-            previewPath,
-          ],
-          { timeout: 30000 }
-        );
+
+        if (hasCutPip) {
+          const preDur = Math.max(0.1, Number((rawCutAt - startSec).toFixed(3)));
+          const postDur = Math.max(0.1, Number((endSec - rawCutAt).toFixed(3)));
+          await execFileAsync(
+            'ffmpeg',
+            [
+              '-y',
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-ss',
+              startSec.toFixed(3),
+              '-t',
+              preDur.toFixed(3),
+              '-i',
+              ctx.tmpInputPath,
+              '-f',
+              'lavfi',
+              '-i',
+              'sine=frequency=880:sample_rate=16000:duration=0.065',
+              '-ss',
+              rawCutAt.toFixed(3),
+              '-t',
+              postDur.toFixed(3),
+              '-i',
+              ctx.tmpInputPath,
+              '-filter_complex',
+              '[0:a]aformat=sample_rates=16000:channel_layouts=mono[a0];[1:a]volume=0.18,afade=t=in:st=0:d=0.01,afade=t=out:st=0.05:d=0.015,aformat=sample_rates=16000:channel_layouts=mono[pip];[2:a]aformat=sample_rates=16000:channel_layouts=mono[a2];[a0][pip][a2]concat=n=3:v=0:a=1[out]',
+              '-map',
+              '[out]',
+              '-ac',
+              '1',
+              '-ar',
+              '16000',
+              previewPath,
+            ],
+            { timeout: 30000 }
+          );
+        } else {
+          await execFileAsync(
+            'ffmpeg',
+            [
+              '-y',
+              '-hide_banner',
+              '-loglevel',
+              'error',
+              '-ss',
+              startSec.toFixed(3),
+              '-t',
+              dur.toFixed(3),
+              '-i',
+              ctx.tmpInputPath,
+              '-ac',
+              '1',
+              '-ar',
+              '16000',
+              previewPath,
+            ],
+            { timeout: 30000 }
+          );
+        }
         wavPath = previewPath;
       }
 
@@ -1981,12 +3823,159 @@ export function registerPipelineRoutes(app: Express): void {
       }
       const buf = await fs.promises.readFile(wavPath);
       res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Cache-Control', 'no-store');
       return res.send(buf);
     } catch (err: unknown) {
       const msg =
         err instanceof Error
           ? err.message
           : 'Unable to stream master interval preview.';
+      return res.status(500).json({ error: msg });
+    }
+  });
+
+  // Live 5-second crossfaded Join Preview — uses the EXACT same -ss/-t/acrossfade FFmpeg pipeline as Stage 4!
+  app.get('/api/pipeline/jobs/:jobId/join-preview', async (req, res) => {
+    const jobId = req.params.jobId;
+    if (
+      !verifyTempMediaToken(`preview:${jobId}`, req.query.exp, req.query.sig)
+    ) {
+      return res.status(403).json({
+        error: 'Invalid or expired signed media token for join preview.',
+      });
+    }
+
+    const ctx = pendingJobsMap.get(jobId);
+    if (!ctx) {
+      return res.status(404).json({
+        error: 'No active ad review session found for this job.',
+      });
+    }
+    ctx.lastTouchedMs = Date.now();
+
+    try {
+      const rawStart = Number(req.query.start);
+      const rawEnd = Number(req.query.end);
+      if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) {
+        return res.status(400).json({
+          error: 'Valid start and end query timestamps are required.',
+        });
+      }
+
+      const startSec = Math.max(0, Math.min(ctx.totalDurationSec, rawStart));
+      const endSec = Math.max(
+        startSec,
+        Math.min(ctx.totalDurationSec, rawEnd)
+      );
+
+      const preStart = Math.max(0, startSec - 2.5);
+      const preDur = Math.max(0, startSec - preStart);
+      const postEnd = Math.min(ctx.totalDurationSec, endSec + 2.5);
+      const postDur = Math.max(0, postEnd - endSec);
+
+      const joinPath = `${ctx.safePrefix}_join_prev_${Math.round(
+        startSec * 1000
+      )}_${Math.round(endSec * 1000)}.wav`;
+      ctx.tmpFilesToClean.push(joinPath);
+
+      if (preDur >= 0.25 && postDur >= 0.25) {
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-ss',
+            preStart.toFixed(3),
+            '-t',
+            preDur.toFixed(3),
+            '-i',
+            ctx.tmpInputPath,
+            '-ss',
+            endSec.toFixed(3),
+            '-t',
+            postDur.toFixed(3),
+            '-i',
+            ctx.tmpInputPath,
+            '-filter_complex',
+            '[0:a][1:a]acrossfade=d=0.03:c1=tri:c2=tri[out]',
+            '-map',
+            '[out]',
+            '-ac',
+            '1',
+            '-ar',
+            '16000',
+            joinPath,
+          ],
+          { timeout: 30000 }
+        );
+      } else if (postDur >= 0.25) {
+        const soloEnd = Math.min(ctx.totalDurationSec, endSec + 3.5);
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-ss',
+            endSec.toFixed(3),
+            '-t',
+            Math.max(0.5, soloEnd - endSec).toFixed(3),
+            '-i',
+            ctx.tmpInputPath,
+            '-ac',
+            '1',
+            '-ar',
+            '16000',
+            joinPath,
+          ],
+          { timeout: 30000 }
+        );
+      } else if (preDur >= 0.25) {
+        const soloStart = Math.max(0, startSec - 3.5);
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-ss',
+            soloStart.toFixed(3),
+            '-t',
+            Math.max(0.5, startSec - soloStart).toFixed(3),
+            '-i',
+            ctx.tmpInputPath,
+            '-ac',
+            '1',
+            '-ar',
+            '16000',
+            joinPath,
+          ],
+          { timeout: 30000 }
+        );
+      } else {
+        return res
+          .status(400)
+          .json({ error: 'Selected cut spans the entire episode.' });
+      }
+
+      if (!fs.existsSync(joinPath)) {
+        return res
+          .status(404)
+          .json({ error: 'Join preview WAV clip unavailable.' });
+      }
+      const buf = await fs.promises.readFile(joinPath);
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Cache-Control', 'no-store');
+      return res.send(buf);
+    } catch (err: unknown) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to render live join preview.';
       return res.status(500).json({ error: msg });
     }
   });
@@ -2058,6 +4047,7 @@ export function registerPipelineRoutes(app: Express): void {
           category?: string;
           startSec?: number;
           endSec?: number;
+          manuallyNudged?: boolean;
         }>;
         showName?: string;
         episodeTitle?: string;
@@ -2114,6 +4104,7 @@ export function registerPipelineRoutes(app: Express): void {
         startTime: number;
         endTime: number;
         reason: string;
+        manuallyNudged?: boolean;
       }> = [];
       let newlyLearned = 0;
 
@@ -2148,11 +4139,17 @@ export function registerPipelineRoutes(app: Express): void {
           .trim()
           .slice(0, 64);
 
+        const wasTrimmedByUser =
+          Boolean(dec?.manuallyNudged) ||
+          Math.abs(effectiveStart - item.startSec) >= 0.05 ||
+          Math.abs(effectiveEnd - item.endSec) >= 0.05;
+
         finalSegmentsToStrip.push({
           category: effectiveCategory,
           label: effectiveLabel,
           startTime: effectiveStart,
           endTime: effectiveEnd,
+          manuallyNudged: wasTrimmedByUser,
           reason:
             item.source === 'signature'
               ? `Verified Signature Cut (${item.reason})`
@@ -2160,9 +4157,14 @@ export function registerPipelineRoutes(app: Express): void {
         });
 
         if (item.source === 'ai' && dec?.saveAsSignature) {
-          const wasTrimmedByUser =
-            Math.abs(effectiveStart - item.startSec) >= 0.05 ||
-            Math.abs(effectiveEnd - item.endSec) >= 0.05;
+          applyJobProgressInMemory(ctx.job, {
+            phase: 'stage4',
+            percent: 86,
+            subLabel: `Learning signature: ${effectiveLabel}`,
+            detail: 'Saving fingerprint to Firestore & Drive',
+            waitingOn: 'Firestore & Drive',
+            hitsFound: finalSegmentsToStrip.length,
+          });
           const isNew = await incorporateApprovedAdSignature(
             ctx,
             {
@@ -2171,6 +4173,7 @@ export function registerPipelineRoutes(app: Express): void {
               startTime: effectiveStart,
               endTime: effectiveEnd,
               reason: item.reason,
+              respectManualTrim: wasTrimmedByUser,
               previewWavPath: wasTrimmedByUser
                 ? undefined
                 : item.previewWavPath,
@@ -2264,10 +4267,13 @@ export function registerPipelineRoutes(app: Express): void {
       }
 
       if (action === 'scrap') {
+        cancelScheduledRetryTimer(jobId);
+        scheduledStartCallbacksMap.delete(jobId);
         pendingJobsMap.delete(jobId);
         Object.assign(ctx.job, {
           status: 'cancelled',
           recoveryAvailable: false,
+          retryScheduledAt: undefined,
           approvalRequired: false,
           pendingApprovalCount: 0,
           adReviewPendingCount: 0,
@@ -2280,6 +4286,9 @@ export function registerPipelineRoutes(app: Express): void {
       }
 
       if (action === 'save-as-is') {
+        cancelScheduledRetryTimer(jobId);
+        scheduledStartCallbacksMap.delete(jobId);
+        ctx.job.retryScheduledAt = undefined;
         if (!ctx.driveHierarchyCreated) {
           ctx.driveHierarchy = await ensureNestedDriveWorkspaceHierarchy(
             ctx.accessToken,
@@ -2309,6 +4318,154 @@ export function registerPipelineRoutes(app: Express): void {
         err instanceof Error ? err.message : 'Failed to resolve paused job.';
       return res.status(500).json({ error: msg });
     }
+  });
+
+  // Retry Stage 2 AI Detection immediately OR schedule a delayed automatic retry (1–180 minutes)
+  app.post('/api/pipeline/jobs/:jobId/retry-ai', async (req, res) => {
+    const jobId = req.params.jobId;
+    const {
+      delayMinutes = 0,
+      cancelSchedule = false,
+      firebaseIdToken,
+      aiModelMode: rawAiModelMode,
+    } = (req.body || {}) as {
+      delayMinutes?: number;
+      cancelSchedule?: boolean;
+      firebaseIdToken?: string;
+      aiModelMode?: AiModelMode;
+    };
+    const requestedAiModelMode: AiModelMode | undefined =
+      rawAiModelMode === 'groq'
+        ? 'groq'
+        : rawAiModelMode === 'flash-lite'
+        ? 'flash-lite'
+        : rawAiModelMode === 'balanced'
+        ? 'balanced'
+        : undefined;
+
+    const authHeader = req.headers.authorization || '';
+    const freshToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+
+    // Case 1: Job is waiting on a scheduled delayed /start callback
+    const scheduledStartCb = scheduledStartCallbacksMap.get(jobId);
+    const queuedJob = pipelineJobsMap.get(jobId);
+    if (scheduledStartCb && queuedJob && !pendingJobsMap.has(jobId)) {
+      if (requestedAiModelMode) {
+        queuedJob.aiModelMode = requestedAiModelMode;
+      }
+      cancelScheduledRetryTimer(jobId);
+      if (cancelSchedule) {
+        scheduledStartCallbacksMap.delete(jobId);
+        queuedJob.status = 'cancelled';
+        queuedJob.retryScheduledAt = undefined;
+        queuedJob.stage = 'Scheduled retry cancelled by user';
+        pipelineJobsMap.set(jobId, { ...queuedJob });
+        await syncJobToFirestoreRest(queuedJob, firebaseIdToken);
+        return res.json({ ok: true, mode: 'cancelled', job: queuedJob });
+      }
+      const safeDelayMin =
+        typeof delayMinutes === 'number' && Number.isFinite(delayMinutes)
+          ? Math.max(0, Math.min(180, Math.round(delayMinutes)))
+          : 0;
+      if (safeDelayMin <= 0) {
+        scheduledStartCb();
+        return res.json({
+          ok: true,
+          mode: 'immediate',
+          job: pipelineJobsMap.get(jobId) || queuedJob,
+        });
+      }
+      const nextAt = Date.now() + safeDelayMin * 60_000;
+      queuedJob.retryScheduledAt = nextAt;
+      queuedJob.stage = `Scheduled Retry · Starting in ${safeDelayMin} min`;
+      pipelineJobsMap.set(jobId, { ...queuedJob });
+      const timer = setTimeout(() => {
+        scheduledStartCb();
+      }, safeDelayMin * 60_000);
+      timer.unref();
+      scheduledRetryTimersMap.set(jobId, timer);
+      await syncJobToFirestoreRest(queuedJob, firebaseIdToken);
+      return res.json({
+        ok: true,
+        mode: 'scheduled',
+        retryScheduledAt: nextAt,
+        job: queuedJob,
+      });
+    }
+
+    // Case 2: Job is paused in AI Recovery with cached audio in pendingJobsMap
+    const ctx = pendingJobsMap.get(jobId);
+    if (!ctx) {
+      return res.status(404).json({
+        error:
+          'Cached AI recovery session expired. Use Re-Run or schedule a fresh delayed retry instead.',
+      });
+    }
+
+    ctx.lastTouchedMs = Date.now();
+    if (freshToken) {
+      ctx.accessToken = freshToken;
+    }
+    if (firebaseIdToken) {
+      ctx.firebaseIdToken = firebaseIdToken;
+    }
+    if (requestedAiModelMode) {
+      ctx.aiModelMode = requestedAiModelMode;
+      ctx.job.aiModelMode = requestedAiModelMode;
+    }
+
+    cancelScheduledRetryTimer(jobId);
+
+    if (cancelSchedule) {
+      ctx.job.retryScheduledAt = undefined;
+      ctx.job.recoveryAvailable = true;
+      ctx.job.stage =
+        'Scheduled retry cancelled · Paused — Retry Now or Schedule Later';
+      pipelineJobsMap.set(jobId, { ...ctx.job });
+      await syncJobToFirestoreRest(ctx.job, ctx.firebaseIdToken);
+      return res.json({ ok: true, mode: 'cancelled', job: ctx.job });
+    }
+
+    const safeDelayMin =
+      typeof delayMinutes === 'number' && Number.isFinite(delayMinutes)
+        ? Math.max(0, Math.min(180, Math.round(delayMinutes)))
+        : 0;
+
+    if (safeDelayMin <= 0) {
+      ctx.job.retryScheduledAt = undefined;
+      ctx.job.recoveryAvailable = false;
+      ctx.job.stage = 'Resuming Stage 2 AI Detection now...';
+      pipelineJobsMap.set(jobId, { ...ctx.job });
+      void resumeStage2AiForPendingJob(jobId);
+      return res.json({ ok: true, mode: 'immediate', job: ctx.job });
+    }
+
+    const retryAtMs = Date.now() + safeDelayMin * 60_000;
+    ctx.job.retryScheduledAt = retryAtMs;
+    ctx.job.recoveryAvailable = true;
+    ctx.job.stage = `Scheduled AI Retry in ${safeDelayMin} min · Audio cached on server`;
+    applyJobProgressInMemory(ctx.job, {
+      phase: ctx.job.progress?.phase || 'stage2',
+      percent: ctx.job.progress?.percent ?? 40,
+      subLabel: `Scheduled AI retry in ${safeDelayMin} min`,
+      detail: 'Audio cached on server · Will resume automatically',
+      waitingOn: 'Schedule Timer',
+      hitsFound: ctx.verifiedAdSegments.length,
+    });
+    await syncJobToFirestoreRest(ctx.job, ctx.firebaseIdToken);
+
+    const timer = setTimeout(() => {
+      void resumeStage2AiForPendingJob(jobId);
+    }, safeDelayMin * 60_000);
+    timer.unref();
+    scheduledRetryTimersMap.set(jobId, timer);
+
+    return res.json({
+      ok: true,
+      mode: 'scheduled',
+      retryScheduledAt: retryAtMs,
+      job: ctx.job,
+    });
   });
 
   // Sync/Export Saved Firestore Ad Signatures into Google Drive /[rootFolderName]/Ad Signatures/[Show_Name]
@@ -2942,6 +5099,8 @@ export function registerPipelineRoutes(app: Express): void {
         if (uid) {
           for (const [jId, ctx] of Array.from(pendingJobsMap.entries())) {
             if (ctx.job.ownerId === uid) {
+              cancelScheduledRetryTimer(jId);
+              scheduledStartCallbacksMap.delete(jId);
               pendingJobsMap.delete(jId);
               await cleanupTmpFilesList(ctx.tmpFilesToClean);
               clearedCount++;
@@ -2949,6 +5108,8 @@ export function registerPipelineRoutes(app: Express): void {
           }
           for (const [jId, pJob] of Array.from(pipelineJobsMap.entries())) {
             if (pJob.ownerId === uid) {
+              cancelScheduledRetryTimer(jId);
+              scheduledStartCallbacksMap.delete(jId);
               pipelineJobsMap.delete(jId);
               clearedCount++;
             }
@@ -2967,15 +5128,21 @@ export function registerPipelineRoutes(app: Express): void {
         const searchRes = await fetch(
           `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(
             queryString
-          )}&fields=files(id,name,webViewLink)&supportsAllDrives=true&includeItemsFromAllDrives=true`,
+          )}&orderBy=createdTime%20asc&fields=files(id,name,webViewLink,createdTime,appProperties)&supportsAllDrives=true&includeItemsFromAllDrives=true`,
           { headers: driveHeaders }
         );
         if (searchRes.ok) {
           const data = (await searchRes.json()) as {
-            files?: Array<{ id: string; name: string; webViewLink?: string }>;
+            files?: Array<{
+              id: string;
+              name: string;
+              webViewLink?: string;
+              createdTime?: string;
+              appProperties?: Record<string, string>;
+            }>;
           };
           if (data.files && data.files.length > 0) {
-            rootFolder = data.files[0];
+            rootFolder = sortDriveFolderCandidates(data.files)[0];
             break;
           }
         }

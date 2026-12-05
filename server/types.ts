@@ -1,3 +1,25 @@
+export type AiModelMode = 'balanced' | 'flash-lite' | 'groq';
+
+export type PipelinePhaseKey =
+  | 'ingest'
+  | 'stage1'
+  | 'stage2'
+  | 'stage3'
+  | 'stage4';
+
+export interface JobLiveProgress {
+  phase: PipelinePhaseKey;
+  percent: number;
+  subLabel: string;
+  detail?: string;
+  waitingOn?: string;
+  subCurrent?: number;
+  subTotal?: number;
+  hitsFound?: number;
+  phaseStartedAt?: number;
+  jobStartedAt?: number;
+}
+
 export interface ServerPipelineJobState {
   jobId: string;
   ownerId: string;
@@ -12,7 +34,9 @@ export interface ServerPipelineJobState {
     | 'failed'
     | 'cancelled';
   stage: string;
+  progress?: JobLiveProgress;
   showName?: string;
+  networkName?: string;
   hasCustomShowName?: boolean;
   episodeTitle: string;
   hasCustomEpisodeTitle?: boolean;
@@ -42,8 +66,12 @@ export interface ServerPipelineJobState {
   estimatedFullFileTokens?: number;
   errorMessage?: string;
   recoveryAvailable?: boolean;
+  isHighDemandError?: boolean;
+  retryScheduledAt?: number;
+  retryAttemptCount?: number;
   approvalRequired?: boolean;
   pendingApprovalCount?: number;
+  aiModelMode?: AiModelMode;
 }
 
 export interface FinalAdReviewServerItem {
@@ -56,8 +84,18 @@ export interface FinalAdReviewServerItem {
   durationSec: number;
   confidence: number;
   reason: string;
+  beforeAdWords?: string;
   firstAdWords?: string;
   lastAdWords?: string;
+  afterAdWords?: string;
+  startEdgeQuality?: 'clean-pause' | 'tight-review';
+  endEdgeQuality?: 'clean-pause' | 'tight-review';
+  startEdgeNote?: string;
+  endEdgeNote?: string;
+  nearbyStartPauses?: number[];
+  nearbyEndPauses?: number[];
+  isBackToBackSpot?: boolean;
+  manuallyNudged?: boolean;
   signatureId?: string;
   clipStartSec?: number;
   clipEndSec?: number;
@@ -86,6 +124,7 @@ export interface VerifiedAdSegment {
   reason: string;
   signatureId?: string;
   confidence?: number;
+  manuallyNudged?: boolean;
 }
 
 export interface PendingJobContext {
@@ -107,18 +146,36 @@ export interface PendingJobContext {
   driveHierarchy: DriveWorkspaceHierarchy;
   driveHierarchyCreated?: boolean;
   showNameNeedsIntroFallback?: boolean;
+  networkName?: string;
   verifiedAdSegments: VerifiedAdSegment[];
   candidateClipsCount: number;
   candidateDurationSec: number;
   stage1MatchedCount: number;
   learnedSignaturesCount: number;
   finalCleanAudioDriveId?: string;
+  aiModelMode?: AiModelMode;
+  pass1Checkpoint?: {
+    chunkKey: string;
+    completedIndices: number[];
+    candidates: Array<{
+      startSec: number;
+      endSec: number;
+      confidence: number;
+      reason: string;
+      clipStartSec: number;
+      clipEndSec: number;
+      startOffsetSec: number;
+      endOffsetSec: number;
+    }>;
+    debugMappings: string[];
+  };
 }
 
 export interface ServerAdSignature {
   signatureId: string;
   ownerId: string;
   showName: string;
+  networkName?: string;
   label: string;
   category: string;
   durationSec: number;
@@ -130,6 +187,7 @@ export interface ServerAdSignature {
   sourceType: 'stage3-auto' | 'manual-ui';
   driveSignatureFileLink?: string;
   createdAtRaw?: unknown;
+  matchTier?: 'same-show' | 'same-network' | 'global';
 }
 
 export interface RssXmlEpisodeInput {

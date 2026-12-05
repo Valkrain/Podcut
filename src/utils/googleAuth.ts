@@ -125,10 +125,42 @@ for (const scope of SCOPES) {
   provider.addScope(scope);
 }
 
-// Flag to indicate if we are in the middle of a sign-in flow
+// Flag & promise deduplication to prevent concurrent Sign-In popups
 let isSigningIn = false;
+let inFlightSignInPromise: Promise<{
+  user: User;
+  accessToken: string;
+  hasWriteScope: boolean;
+} | null> | null = null;
 // Cache the access token in memory only (never in localStorage/sessionStorage)
 let cachedAccessToken: string | null = null;
+const accessTokenListeners = new Set<(token: string | null) => void>();
+
+function notifyAccessTokenListeners(token: string | null): void {
+  cachedAccessToken = token;
+  for (const listener of accessTokenListeners) {
+    try {
+      listener(token);
+    } catch {
+      // ignore subscriber errors
+    }
+  }
+}
+
+export const getCachedAccessToken = (): string | null => cachedAccessToken;
+
+export const clearCachedAccessToken = (): void => {
+  notifyAccessTokenListeners(null);
+};
+
+export const subscribeToAccessToken = (
+  listener: (token: string | null) => void
+): (() => void) => {
+  accessTokenListeners.add(listener);
+  return () => {
+    accessTokenListeners.delete(listener);
+  };
+};
 
 export const initAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
@@ -139,50 +171,98 @@ export const initAuth = (
       if (cachedAccessToken) {
         if (onAuthSuccess) onAuthSuccess(user, cachedAccessToken);
       } else if (!isSigningIn) {
-        cachedAccessToken = null;
+        notifyAccessTokenListeners(null);
         if (onAuthFailure) onAuthFailure();
       }
     } else {
-      cachedAccessToken = null;
+      notifyAccessTokenListeners(null);
       if (onAuthFailure) onAuthFailure();
     }
   });
 };
+
+function getFirebaseErrorCode(error: unknown): string {
+  return typeof error === 'object' && error !== null && 'code' in error
+    ? String((error as { code?: unknown }).code || '')
+    : '';
+}
+
+function formatAuthSignInError(error: unknown): Error {
+  const code = getFirebaseErrorCode(error);
+  if (code === 'auth/popup-blocked') {
+    return new Error(
+      'Your browser blocked the Google Sign-In popup. Please allow popups for this site in your browser settings and tap Sign In again.'
+    );
+  }
+  if (
+    code === 'auth/popup-closed-by-user' ||
+    code === 'auth/cancelled-popup-request'
+  ) {
+    return new Error(
+      'Google Sign-In popup was closed before completing. Tap Sign In again to connect Google Drive.'
+    );
+  }
+  if (code === 'auth/unauthorized-domain') {
+    return new Error(
+      `This domain (${window.location.hostname}) is not authorized in Firebase Authentication yet. Reload the page or add it in Firebase Console → Authentication → Settings → Authorized domains.`
+    );
+  }
+  if (error instanceof Error) return error;
+  return new Error('Google Sign-In failed. Please try again.');
+}
 
 export const googleSignIn = async (): Promise<{
   user: User;
   accessToken: string;
   hasWriteScope: boolean;
 } | null> => {
-  try {
-    isSigningIn = true;
-    const freshProvider = new GoogleAuthProvider();
-    for (const scope of SCOPES) {
-      freshProvider.addScope(scope);
-    }
-    freshProvider.setCustomParameters({
-      include_granted_scopes: 'true',
-    });
-
-    const result = await signInWithPopup(auth, freshProvider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error('Failed to obtain Google Drive OAuth access token.');
-    }
-
-    cachedAccessToken = credential.accessToken;
-    const hasWriteScope = await checkTokenHasDriveWriteScope(cachedAccessToken);
-    return {
-      user: result.user,
-      accessToken: cachedAccessToken,
-      hasWriteScope,
-    };
-  } catch (error: unknown) {
-    console.error('Google Sign-In error:', error);
-    throw error;
-  } finally {
-    isSigningIn = false;
+  if (inFlightSignInPromise) {
+    return inFlightSignInPromise;
   }
+
+  inFlightSignInPromise = (async () => {
+    try {
+      isSigningIn = true;
+      const freshProvider = new GoogleAuthProvider();
+      for (const scope of SCOPES) {
+        freshProvider.addScope(scope);
+      }
+      freshProvider.setCustomParameters({
+        include_granted_scopes: 'true',
+      });
+
+      const result = await signInWithPopup(auth, freshProvider);
+      const credential = GoogleAuthProvider.credentialFromResult(result);
+      if (!credential?.accessToken) {
+        throw new Error('Failed to obtain Google Drive OAuth access token.');
+      }
+
+      const token = credential.accessToken;
+      notifyAccessTokenListeners(token);
+      const hasWriteScope = await checkTokenHasDriveWriteScope(token);
+      return {
+        user: result.user,
+        accessToken: token,
+        hasWriteScope,
+      };
+    } catch (error: unknown) {
+      const code = getFirebaseErrorCode(error);
+      if (
+        code === 'auth/popup-closed-by-user' ||
+        code === 'auth/cancelled-popup-request'
+      ) {
+        console.info('Google Sign-In popup closed before completing.');
+        return null;
+      }
+      console.error('Google Sign-In error:', error);
+      throw formatAuthSignInError(error);
+    } finally {
+      isSigningIn = false;
+      inFlightSignInPromise = null;
+    }
+  })();
+
+  return inFlightSignInPromise;
 };
 
 export const checkTokenHasDriveWriteScope = async (
@@ -222,7 +302,7 @@ export const getFirebaseIdToken = async (): Promise<string | null> => {
 
 export const logout = async () => {
   await auth.signOut();
-  cachedAccessToken = null;
+  notifyAccessTokenListeners(null);
 };
 
 // Defensive payload truncation & validation helpers synchronized with firebase-blueprint.json
@@ -454,10 +534,28 @@ export function subscribeToUserPodcastJobs(
 }
 
 /**
+ * Deletes an orphaned or cancelled job document from /jobs/{jobId}.
+ */
+export async function deleteFirestorePodcastJob(jobId: string): Promise<void> {
+  if (!auth.currentUser) return;
+  const validJobId = String(jobId || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 128);
+  if (!validJobId) return;
+  const path = `jobs/${validJobId}`;
+  try {
+    await deleteDoc(doc(db, 'jobs', validJobId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+/**
  * Saves or deduplicates a learned acoustic AdSignature in /users/{uid}/ad_signatures/{signatureId}.
  */
 export async function saveAdSignatureToFirestore(params: {
   showName: string;
+  networkName?: string;
   label: string;
   category: SegmentCategory;
   durationSec: number;
@@ -484,10 +582,15 @@ export async function saveAdSignatureToFirestore(params: {
     const existingSnap = await getDoc(docRef);
     if (existingSnap.exists()) {
       const existingData = existingSnap.data() as AdSignature;
+      const cleanNetwork = sanitizeString(
+        params.networkName || existingData.networkName || '',
+        150
+      ).trim();
       await updateDoc(docRef, {
         hitCount: Math.min(1000000, (existingData.hitCount || 0) + 1),
         label: sanitizeString(params.label || existingData.label, 300),
         showName: sanitizeString(params.showName || existingData.showName, 300),
+        ...(cleanNetwork ? { networkName: cleanNetwork } : {}),
         ...(params.driveSignatureFileLink
           ? {
               driveSignatureFileLink: sanitizeString(
@@ -527,6 +630,11 @@ export async function saveAdSignatureToFirestore(params: {
       updatedAt: serverTimestamp(),
     };
 
+    const cleanNewNetwork = sanitizeString(params.networkName || '', 150).trim();
+    if (cleanNewNetwork) {
+      payload.networkName = cleanNewNetwork;
+    }
+
     if (params.driveSignatureFileLink) {
       payload.driveSignatureFileLink = sanitizeString(
         params.driveSignatureFileLink,
@@ -558,6 +666,45 @@ export async function deleteAdSignatureFromFirestore(
     );
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+/**
+ * Updates allowed mutable metadata fields (hitCount, label) on an existing saved AdSignature
+ * in /users/{uid}/ad_signatures/{signatureId}, strictly compliant with firestore.rules.
+ */
+export async function updateAdSignatureMetadataInFirestore(
+  signatureId: string,
+  updates: { hitCount?: number; label?: string; networkName?: string }
+): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) return;
+
+  const validId = signatureId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  const path = `users/${currentUser.uid}/ad_signatures/${validId}`;
+  const docRef = doc(db, 'users', currentUser.uid, 'ad_signatures', validId);
+
+  const payload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+
+  if (typeof updates.hitCount === 'number' && Number.isFinite(updates.hitCount)) {
+    payload.hitCount = Math.max(
+      0,
+      Math.min(1000000, Math.round(updates.hitCount))
+    );
+  }
+  if (typeof updates.label === 'string' && updates.label.trim()) {
+    payload.label = sanitizeString(updates.label.trim(), 300);
+  }
+  if (typeof updates.networkName === 'string' && updates.networkName.trim()) {
+    payload.networkName = sanitizeString(updates.networkName.trim(), 150);
+  }
+
+  try {
+    await updateDoc(docRef, payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -730,6 +877,182 @@ export function subscribeToUserCustomRssFeeds(
   );
 }
 
+/**
+ * Deterministically derives a clean Firestore ID from a podcast RSS feed URL.
+ */
+export function deriveSourceFeedId(feedUrl: string): string {
+  const normalized = String(feedUrl || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/\/+$/, '');
+  let hash = 2166136261;
+  for (let i = 0; i < normalized.length; i++) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const slug = normalized
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64);
+  const hex = (hash >>> 0).toString(16).padStart(8, '0');
+  return `src-${slug || 'feed'}-${hex}`.slice(0, 128);
+}
+
+/**
+ * Creates or updates a saved external podcast source RSS feed in /users/{uid}/saved_source_feeds/{sourceFeedId}.
+ */
+export async function saveSourceRssFeedToFirestore(params: {
+  sourceFeedId?: string;
+  feedUrl: string;
+  showName: string;
+  feedDescription?: string;
+  episodeCount?: number;
+  processedEpisodeIds?: string[];
+}): Promise<string> {
+  const currentUser = auth.currentUser;
+  const cleanFeedId = (
+    params.sourceFeedId || deriveSourceFeedId(params.feedUrl)
+  )
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 128);
+  if (!currentUser) {
+    return cleanFeedId;
+  }
+
+  const path = `users/${currentUser.uid}/saved_source_feeds/${cleanFeedId}`;
+  const docRef = doc(
+    db,
+    'users',
+    currentUser.uid,
+    'saved_source_feeds',
+    cleanFeedId
+  );
+
+  try {
+    const existingSnap = await getDoc(docRef);
+    const existingData = existingSnap.exists()
+      ? (existingSnap.data() as import('../types/podcast').SavedSourceFeed)
+      : null;
+
+    const mergedEpisodeIds = Array.from(
+      new Set([
+        ...(Array.isArray(params.processedEpisodeIds)
+          ? params.processedEpisodeIds
+          : []),
+        ...(Array.isArray(existingData?.processedEpisodeIds)
+          ? existingData.processedEpisodeIds
+          : []),
+      ])
+    )
+      .map((id) => sanitizeString(id, 256).trim())
+      .filter((id) => id.length > 0)
+      .slice(0, 100);
+
+    const safeFeedUrl =
+      sanitizeString(
+        params.feedUrl || existingData?.feedUrl || '',
+        2048
+      ).trim() || 'https://example.com/feed.xml';
+    const safeShowName =
+      sanitizeString(
+        params.showName || existingData?.showName || '',
+        300
+      ).trim() || 'Podcast RSS Feed';
+    const rawEpisodeCount =
+      typeof params.episodeCount === 'number' &&
+      Number.isFinite(params.episodeCount)
+        ? params.episodeCount
+        : existingData?.episodeCount ?? 0;
+    const safeEpisodeCount = Math.max(
+      0,
+      Math.min(2000, Math.round(rawEpisodeCount))
+    );
+
+    const commonFields: Record<string, unknown> = {
+      feedUrl: safeFeedUrl,
+      showName: safeShowName,
+      episodeCount: safeEpisodeCount,
+      processedEpisodeIds: mergedEpisodeIds,
+      lastBrowsedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+
+    const desc =
+      params.feedDescription !== undefined
+        ? params.feedDescription
+        : existingData?.feedDescription;
+    if (desc !== undefined) {
+      commonFields.feedDescription = sanitizeString(desc, 1000);
+    }
+
+    if (existingSnap.exists()) {
+      await updateDoc(docRef, commonFields);
+      return cleanFeedId;
+    }
+
+    await setDoc(docRef, {
+      sourceFeedId: cleanFeedId,
+      ownerId: currentUser.uid,
+      ...commonFields,
+      createdAt: serverTimestamp(),
+    });
+    return cleanFeedId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+/**
+ * Deletes a saved external podcast source RSS feed from /users/{uid}/saved_source_feeds/{sourceFeedId}.
+ */
+export async function deleteSavedSourceRssFeedFromFirestore(
+  sourceFeedId: string
+): Promise<void> {
+  const currentUser = auth.currentUser;
+  if (!currentUser) return;
+
+  const validId = sourceFeedId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128);
+  const path = `users/${currentUser.uid}/saved_source_feeds/${validId}`;
+  try {
+    await deleteDoc(
+      doc(db, 'users', currentUser.uid, 'saved_source_feeds', validId)
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+/**
+ * Subscribes in real time to the signed-in user's saved external podcast RSS feeds.
+ */
+export function subscribeToUserSavedSourceFeeds(
+  userId: string,
+  onFeedsChange: (
+    feeds: Array<import('../types/podcast').SavedSourceFeed>
+  ) => void
+): () => void {
+  const path = `users/${userId}/saved_source_feeds`;
+  const q = query(
+    collection(db, 'users', userId, 'saved_source_feeds'),
+    where('ownerId', '==', userId)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: Array<import('../types/podcast').SavedSourceFeed> = [];
+      snapshot.forEach((docSnap) => {
+        list.push(docSnap.data() as import('../types/podcast').SavedSourceFeed);
+      });
+      list.sort((a, b) => a.showName.localeCompare(b.showName));
+      onFeedsChange(list);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LIST, path);
+    }
+  );
+}
+
 export interface FullFirestoreWipeSummary {
   deletedJobs: number;
   deletedSignatures: number;
@@ -740,7 +1063,7 @@ export interface FullFirestoreWipeSummary {
 
 /**
  * Deletes ALL Firestore records belonging to the signed-in user:
- * /jobs, /users/{uid}/ad_signatures, /users/{uid}/rss_feeds,
+ * /jobs, /users/{uid}/ad_signatures, /users/{uid}/rss_feeds, /users/{uid}/saved_source_feeds,
  * and /users/{uid}/show_profiles/{showSlug} (deleting nested candidate_voices first to satisfy Master Gate rules).
  */
 export async function clearAllUserFirestoreData(
@@ -822,6 +1145,34 @@ export async function clearAllUserFirestoreData(
         deletedFeeds++;
       } catch (error) {
         handleFirestoreError(error, OperationType.DELETE, `${feedsPath}/${d.id}`);
+      }
+    })
+  );
+
+  // 3b. Delete all saved Source RSS Feeds
+  const sourceFeedsPath = `users/${userId}/saved_source_feeds`;
+  let sourceFeedsSnap;
+  try {
+    sourceFeedsSnap = await getDocs(
+      query(
+        collection(db, 'users', userId, 'saved_source_feeds'),
+        where('ownerId', '==', userId)
+      )
+    );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, sourceFeedsPath);
+  }
+  await Promise.all(
+    sourceFeedsSnap.docs.map(async (d) => {
+      try {
+        await deleteDoc(d.ref);
+        deletedFeeds++;
+      } catch (error) {
+        handleFirestoreError(
+          error,
+          OperationType.DELETE,
+          `${sourceFeedsPath}/${d.id}`
+        );
       }
     })
   );

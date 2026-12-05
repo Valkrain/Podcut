@@ -17,11 +17,11 @@ import {
   Trash2,
   Volume2,
 } from 'lucide-react';
-import { AdSignature, CATEGORY_META } from '../types/podcast';
+import { AdSignature, AiModelMode, CATEGORY_META } from '../types/podcast';
 import {
   auth,
   deleteAdSignatureFromFirestore,
-  getAccessToken,
+  getCachedAccessToken,
   googleSignIn,
   saveAdSignatureToFirestore,
   subscribeToUserAdSignatures,
@@ -32,8 +32,16 @@ import {
   getSignatureClipBlob,
   saveSignatureClipBlob,
 } from '../utils/signatureClipStore';
+import { SignatureAuditModal } from './SignatureAuditModal';
 
-export const AdSignatureLibraryPanel: React.FC = () => {
+interface AdSignatureLibraryPanelProps {
+  aiModelMode?: AiModelMode;
+  onAiModelModeChange?: (mode: AiModelMode) => void;
+}
+
+export const AdSignatureLibraryPanel: React.FC<
+  AdSignatureLibraryPanelProps
+> = ({ aiModelMode = 'balanced', onAiModelModeChange }) => {
   const [user, setUser] = useState<User | null>(auth.currentUser);
   const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
   const [signatures, setSignatures] = useState<AdSignature[]>([]);
@@ -48,6 +56,7 @@ export const AdSignatureLibraryPanel: React.FC = () => {
     'PodCut Studio Library'
   );
   const [showDriveSyncModal, setShowDriveSyncModal] = useState<boolean>(false);
+  const [showAuditModal, setShowAuditModal] = useState<boolean>(false);
   const [isSyncingToDrive, setIsSyncingToDrive] = useState<boolean>(false);
   const [lastSyncedDriveRootLink, setLastSyncedDriveRootLink] = useState<
     string | null
@@ -185,7 +194,7 @@ export const AdSignatureLibraryPanel: React.FC = () => {
       }
 
       // 2. Stream isolated _ad_clip.wav from user's Google Drive /Ad Signatures folder
-      let token = await getAccessToken();
+      let token = getCachedAccessToken();
       if (!token) {
         const res = await googleSignIn();
         token = res?.accessToken || null;
@@ -275,7 +284,7 @@ export const AdSignatureLibraryPanel: React.FC = () => {
       await deleteSignatureClipBlob(sig.signatureId);
 
       let driveRemovedCount = 0;
-      let token = await getAccessToken();
+      let token = getCachedAccessToken();
       if (!token && sig.driveSignatureFileLink) {
         try {
           const authRes = await googleSignIn();
@@ -326,7 +335,7 @@ export const AdSignatureLibraryPanel: React.FC = () => {
     setErrorBanner(null);
     setFeedbackBanner(null);
 
-    let token = await getAccessToken();
+    let token = getCachedAccessToken();
     if (!token) {
       const res = await googleSignIn();
       token = res?.accessToken || null;
@@ -373,6 +382,9 @@ export const AdSignatureLibraryPanel: React.FC = () => {
         if (matchSig && link) {
           await saveAdSignatureToFirestore({
             showName: matchSig.showName,
+            ...(matchSig.networkName
+              ? { networkName: matchSig.networkName }
+              : {}),
             label: matchSig.label,
             category: matchSig.category,
             durationSec: matchSig.durationSec,
@@ -423,6 +435,7 @@ export const AdSignatureLibraryPanel: React.FC = () => {
       return (
         sig.label.toLowerCase().includes(q) ||
         sig.showName.toLowerCase().includes(q) ||
+        (sig.networkName || '').toLowerCase().includes(q) ||
         sig.category.toLowerCase().includes(q)
       );
     });
@@ -543,6 +556,22 @@ export const AdSignatureLibraryPanel: React.FC = () => {
         </div>
       )}
 
+      {/* GEMINI SIGNATURE VERIFICATION & DEDUPLICATION MODAL */}
+      {showAuditModal && (
+        <SignatureAuditModal
+          signatures={signatures}
+          activeShowFilter={showFilter}
+          rootFolderName={rootLibraryFolderName}
+          aiModelMode={aiModelMode}
+          onAiModelModeChange={onAiModelModeChange}
+          onClose={() => setShowAuditModal(false)}
+          onCompleted={(summaryMsg) => {
+            setErrorBanner(null);
+            setFeedbackBanner(summaryMsg);
+          }}
+        />
+      )}
+
       {/* HEADER & SELF-LEARNING STAGE 1 OVERVIEW */}
       <div className="p-6 rounded-xl bg-[#2e1450] border border-[#532b88] flex flex-wrap items-center justify-between gap-6">
         <div className="space-y-1.5 max-w-2xl">
@@ -586,23 +615,36 @@ export const AdSignatureLibraryPanel: React.FC = () => {
           ) : (
             <>
               {signatures.length > 0 && (
-                <button
-                  onClick={() => setShowDriveSyncModal(true)}
-                  disabled={isSyncingToDrive}
-                  className="px-3.5 py-2.5 rounded-lg bg-[#230e40] hover:bg-[#3b1b66] border border-[#6b35b3] text-xs font-semibold text-purple-100 flex items-center gap-2 transition-colors"
-                >
-                  {isSyncingToDrive ? (
-                    <>
-                      <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
-                      <span>Syncing to Drive /Ad Signatures...</span>
-                    </>
-                  ) : (
-                    <>
-                      <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
-                      <span>Sync Signatures to Drive Folder</span>
-                    </>
-                  )}
-                </button>
+                <>
+                  <button
+                    onClick={() => {
+                      stopSignaturePlayback();
+                      setShowAuditModal(true);
+                    }}
+                    className="min-h-[44px] px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-xs font-bold text-[#140526] flex items-center gap-2 transition-colors"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>Audit &amp; Deduplicate (Gemini)</span>
+                  </button>
+
+                  <button
+                    onClick={() => setShowDriveSyncModal(true)}
+                    disabled={isSyncingToDrive}
+                    className="min-h-[44px] px-3.5 py-2.5 rounded-lg bg-[#230e40] hover:bg-[#3b1b66] border border-[#6b35b3] text-xs font-semibold text-purple-100 flex items-center gap-2 transition-colors"
+                  >
+                    {isSyncingToDrive ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" />
+                        <span>Syncing to Drive /Ad Signatures...</span>
+                      </>
+                    ) : (
+                      <>
+                        <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
+                        <span>Sync Signatures to Drive Folder</span>
+                      </>
+                    )}
+                  </button>
+                </>
               )}
 
               {lastSyncedDriveRootLink && (
@@ -814,6 +856,11 @@ export const AdSignatureLibraryPanel: React.FC = () => {
                         <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-amber-400">
                           Show: {sig.showName}
                         </span>
+                        {sig.networkName && (
+                          <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-purple-200/90">
+                            Network: {sig.networkName}
+                          </span>
+                        )}
                         <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-purple-200/75">
                           {sig.sourceType === 'manual-ui'
                             ? 'Manual Signature'

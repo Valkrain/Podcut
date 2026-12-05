@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { User, onAuthStateChanged } from 'firebase/auth';
 import {
   AlertTriangle,
+  Bookmark,
   CheckCircle2,
+  Clock,
   ExternalLink,
   FileAudio,
   FileText,
@@ -22,26 +24,42 @@ import {
   X,
 } from 'lucide-react';
 import {
+  AiModelMode,
   DriveFileInfo,
   DriveFolderInfo,
+  InspectedRssFeedResult,
   PodcastPipelineJob,
+  RssFeedEpisodeCandidate,
+  SavedSourceFeed,
 } from '../types/podcast';
 import { formatTimecode } from '../utils/audioEngine';
 import {
   auth,
+  clearCachedAccessToken,
   createFirestorePodcastJob,
-  getAccessToken,
+  deleteFirestorePodcastJob,
+  deleteSavedSourceRssFeedFromFirestore,
+  deriveSourceFeedId,
+  getCachedAccessToken,
   getFirebaseIdToken,
   googleSignIn,
+  saveSourceRssFeedToFirestore,
+  subscribeToAccessToken,
   subscribeToUserPodcastJobs,
+  subscribeToUserSavedSourceFeeds,
 } from '../utils/googleAuth';
+import { AiModelModeToggle } from './AiModelModeToggle';
 import { ClearLibraryModal } from './ClearLibraryModal';
+import { JobProgressTracker } from './JobProgressTracker';
+import { RssEpisodePickerModal } from './RssEpisodePickerModal';
 import { RssExportModal } from './RssExportModal';
 import { Stage3AdReviewModal } from './Stage3AdReviewModal';
 
 interface DriveBatchPanelProps {
   outputFolderName: string;
   onOutputFolderNameChange: (name: string) => void;
+  aiModelMode?: AiModelMode;
+  onAiModelModeChange?: (mode: AiModelMode) => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -60,12 +78,75 @@ function extractDriveFolderIdFromInput(raw: string): string {
   return trimmed.replace(/[^a-zA-Z0-9_-]/g, '');
 }
 
+const RETRY_DELAY_PRESETS = [5, 15, 30, 60];
+
+function formatCountdown(targetMs: number, nowMs: number): string {
+  const diffSec = Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
+  if (diffSec <= 0) return 'Starting now...';
+  const mins = Math.floor(diffSec / 60);
+  const secs = diffSec % 60;
+  if (mins >= 60) {
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `${hrs}h ${remMins}m`;
+  }
+  return mins > 0 ? `${mins}m ${secs.toString().padStart(2, '0')}s` : `${secs}s`;
+}
+
+function formatClockTime(targetMs: number): string {
+  try {
+    return new Date(targetMs).toLocaleTimeString([], {
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  } catch {
+    return '';
+  }
+}
+
+function looksLikeHighDemandError(msg?: string): boolean {
+  if (!msg) return false;
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes('high demand') ||
+    lower.includes('unavailable') ||
+    lower.includes('resource_exhausted') ||
+    lower.includes('overloaded') ||
+    lower.includes('rate limit') ||
+    lower.includes('quota') ||
+    /\b(503|429)\b/.test(lower)
+  );
+}
+
+function looksLikeDirectAudioUrl(raw: string): boolean {
+  return /\.(?:mp3|m4a|wav|ogg|aac|opus|flac)(?:[?#]|$)/i.test(raw.trim());
+}
+
+function looksLikeRssFeedUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || looksLikeDirectAudioUrl(trimmed)) return false;
+  return (
+    /\.(?:xml|rss|atom)(?:[?#]|$)/i.test(trimmed) ||
+    /\/(?:rss|feed|feeds|atom)(?:\/|\?|$)/i.test(trimmed) ||
+    /^https?:\/\/feeds\./i.test(trimmed) ||
+    /omnycontent\.com\/d\/playlist\//i.test(trimmed) ||
+    /anchor\.fm\/s\/[^/]+\/podcast\/rss/i.test(trimmed) ||
+    /feeds\.megaphone\.fm|feeds\.simplecast\.com|feeds\.acast\.com|feeds\.transistor\.fm|feeds\.buzzsprout\.com|feeds\.captivate\.fm/i.test(
+      trimmed
+    )
+  );
+}
+
 export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
   outputFolderName,
   onOutputFolderNameChange,
+  aiModelMode = 'balanced',
+  onAiModelModeChange,
 }) => {
   const [user, setUser] = useState<User | null>(auth.currentUser);
-  const [accessToken, setAccessToken] = useState<string | null>(null);
+  const [accessToken, setAccessToken] = useState<string | null>(() =>
+    getCachedAccessToken()
+  );
   const [isLoggingIn, setIsLoggingIn] = useState<boolean>(false);
 
   // Feedback banners
@@ -80,6 +161,26 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
   const [showUrlConfirmModal, setShowUrlConfirmModal] =
     useState<boolean>(false);
   const [isQueuingUrls, setIsQueuingUrls] = useState<boolean>(false);
+  const [isInspectingRss, setIsInspectingRss] = useState<boolean>(false);
+  const [isSavingRssFeed, setIsSavingRssFeed] = useState<boolean>(false);
+  const [showRssPickerModal, setShowRssPickerModal] = useState<boolean>(false);
+  const [rssPickerFeedUrl, setRssPickerFeedUrl] = useState<string>('');
+  const [rssPickerInitialFeed, setRssPickerInitialFeed] =
+    useState<InspectedRssFeedResult | null>(null);
+  const [savedSourceFeeds, setSavedSourceFeeds] = useState<SavedSourceFeed[]>(
+    () => {
+      try {
+        const raw = window.localStorage.getItem('podcut_saved_source_feeds_v1');
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) return parsed as SavedSourceFeed[];
+        }
+      } catch {
+        // ignore storage errors
+      }
+      return [];
+    }
+  );
 
   // Google Drive folder & file browser state
   const [folders, setFolders] = useState<DriveFolderInfo[]>([]);
@@ -101,12 +202,20 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
     useState<boolean>(false);
   const [isQueuingDriveFiles, setIsQueuingDriveFiles] =
     useState<boolean>(false);
+  const [filesPendingDriveDelete, setFilesPendingDriveDelete] = useState<
+    DriveFileInfo[]
+  >([]);
+  const [isDeletingDriveFiles, setIsDeletingDriveFiles] =
+    useState<boolean>(false);
 
   // Pipeline jobs state (Firestore + live server poll merge)
   const [firestoreJobs, setFirestoreJobs] = useState<PodcastPipelineJob[]>([]);
   const [serverJobs, setServerJobs] = useState<PodcastPipelineJob[]>([]);
+  const [serverJobsLoaded, setServerJobsLoaded] = useState<boolean>(false);
   const [resolvingJobId, setResolvingJobId] = useState<string | null>(null);
   const [rerunningJobId, setRerunningJobId] = useState<string | null>(null);
+  const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   // Active modals
   const [reviewingJob, setReviewingJob] = useState<PodcastPipelineJob | null>(
@@ -119,16 +228,17 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
   const pollTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (u) => {
+    const unsubAuth = onAuthStateChanged(auth, (u) => {
       setUser(u);
-      if (u) {
-        const tok = await getAccessToken();
-        setAccessToken(tok);
-      } else {
-        setAccessToken(null);
-      }
+      setAccessToken(u ? getCachedAccessToken() : null);
     });
-    return () => unsub();
+    const unsubToken = subscribeToAccessToken((tok) => {
+      setAccessToken(tok);
+    });
+    return () => {
+      unsubAuth();
+      unsubToken();
+    };
   }, []);
 
   useEffect(() => {
@@ -142,6 +252,113 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
     return () => unsub();
   }, [user?.uid]);
 
+  useEffect(() => {
+    if (!user?.uid) return;
+    const unsub = subscribeToUserSavedSourceFeeds(user.uid, (feeds) => {
+      setSavedSourceFeeds(feeds);
+      try {
+        window.localStorage.setItem(
+          'podcut_saved_source_feeds_v1',
+          JSON.stringify(feeds)
+        );
+      } catch {
+        // ignore storage errors
+      }
+    });
+    return () => unsub();
+  }, [user?.uid]);
+
+  const upsertSavedSourceFeed = useCallback(
+    async (params: {
+      feedUrl: string;
+      showName: string;
+      feedDescription?: string;
+      episodeCount?: number;
+      processedEpisodeIds?: string[];
+    }) => {
+      const cleanUrl = params.feedUrl.trim();
+      if (!cleanUrl) return;
+      const sourceFeedId = deriveSourceFeedId(cleanUrl);
+      const safeShowName = params.showName.trim() || 'Podcast RSS Feed';
+
+      setSavedSourceFeeds((prev) => {
+        const existing = prev.find(
+          (f) =>
+            f.sourceFeedId === sourceFeedId ||
+            f.feedUrl.trim().toLowerCase() === cleanUrl.toLowerCase()
+        );
+        const mergedEpisodeIds = Array.from(
+          new Set([
+            ...(params.processedEpisodeIds || []),
+            ...(existing?.processedEpisodeIds || []),
+          ])
+        ).slice(0, 100);
+        const updatedItem: SavedSourceFeed = {
+          sourceFeedId,
+          ownerId: user?.uid || existing?.ownerId || 'local',
+          feedUrl: cleanUrl,
+          showName: safeShowName,
+          feedDescription:
+            params.feedDescription ?? existing?.feedDescription,
+          episodeCount:
+            typeof params.episodeCount === 'number'
+              ? params.episodeCount
+              : existing?.episodeCount ?? 0,
+          processedEpisodeIds: mergedEpisodeIds,
+        };
+        const next = [
+          updatedItem,
+          ...prev.filter((f) => f.sourceFeedId !== sourceFeedId),
+        ].sort((a, b) => a.showName.localeCompare(b.showName));
+        try {
+          window.localStorage.setItem(
+            'podcut_saved_source_feeds_v1',
+            JSON.stringify(next)
+          );
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+
+      if (auth.currentUser) {
+        await saveSourceRssFeedToFirestore({
+          sourceFeedId,
+          feedUrl: cleanUrl,
+          showName: safeShowName,
+          feedDescription: params.feedDescription,
+          episodeCount: params.episodeCount,
+          processedEpisodeIds: params.processedEpisodeIds,
+        }).catch(() => {});
+      }
+    },
+    [user?.uid]
+  );
+
+  const handleDeleteSavedSourceFeed = useCallback(
+    async (feed: SavedSourceFeed) => {
+      setSavedSourceFeeds((prev) => {
+        const next = prev.filter((f) => f.sourceFeedId !== feed.sourceFeedId);
+        try {
+          window.localStorage.setItem(
+            'podcut_saved_source_feeds_v1',
+            JSON.stringify(next)
+          );
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+      if (auth.currentUser) {
+        await deleteSavedSourceRssFeedFromFirestore(feed.sourceFeedId).catch(
+          () => {}
+        );
+      }
+      setFeedbackBanner(`Removed "${feed.showName}" from Saved RSS Feeds.`);
+    },
+    []
+  );
+
   const fetchServerJobs = useCallback(async () => {
     try {
       const res = await fetch('/api/pipeline/jobs');
@@ -149,11 +366,17 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
       const data = await res.json();
       if (Array.isArray(data.jobs)) {
         setServerJobs(data.jobs as PodcastPipelineJob[]);
+        setServerJobsLoaded(true);
       }
     } catch {
       // ignore transient network glitches while polling
     }
   }, []);
+
+  const serverJobIds = useMemo(
+    () => new Set(serverJobs.map((j) => j.jobId)),
+    [serverJobs]
+  );
 
   // Merge Firestore & server jobs (preferring freshest server state for active/paused jobs)
   const mergedJobs = useMemo(() => {
@@ -175,11 +398,32 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
     () =>
       mergedJobs.some(
         (j) =>
-          j.status === 'queued' ||
-          j.status === 'running' ||
-          j.status === 'awaiting_ad_review'
+          (!serverJobsLoaded || serverJobIds.has(j.jobId)) &&
+          (j.status === 'queued' ||
+            j.status === 'running' ||
+            j.status === 'awaiting_ad_review')
+      ),
+    [mergedJobs, serverJobsLoaded, serverJobIds]
+  );
+
+  const hasScheduledRetries = useMemo(
+    () =>
+      mergedJobs.some(
+        (j) => typeof j.retryScheduledAt === 'number' && j.retryScheduledAt > 0
       ),
     [mergedJobs]
+  );
+
+  const hasLiveRunningJobs = useMemo(
+    () =>
+      mergedJobs.some(
+        (j) =>
+          (!serverJobsLoaded || serverJobIds.has(j.jobId)) &&
+          (j.status === 'queued' || j.status === 'running') &&
+          !(typeof j.retryScheduledAt === 'number' && j.retryScheduledAt > nowMs) &&
+          !j.recoveryAvailable
+      ),
+    [mergedJobs, serverJobsLoaded, serverJobIds, nowMs]
   );
 
   useEffect(() => {
@@ -187,14 +431,24 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
   }, [fetchServerJobs]);
 
   useEffect(() => {
+    if (!hasScheduledRetries && !hasLiveRunningJobs) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [hasScheduledRetries, hasLiveRunningJobs]);
+
+  useEffect(() => {
     if (pollTimerRef.current) {
       window.clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
     }
     if (hasActiveJobs) {
+      const intervalMs = hasLiveRunningJobs ? 1500 : 3500;
       pollTimerRef.current = window.setInterval(() => {
         void fetchServerJobs();
-      }, 2500);
+      }, intervalMs);
     }
     return () => {
       if (pollTimerRef.current) {
@@ -202,26 +456,32 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
         pollTimerRef.current = null;
       }
     };
-  }, [hasActiveJobs, fetchServerJobs]);
+  }, [hasActiveJobs, hasLiveRunningJobs, fetchServerJobs]);
 
   const ensureDriveToken = useCallback(async (): Promise<string | null> => {
-    let tok = accessToken || (await getAccessToken());
-    if (!tok) {
-      setIsLoggingIn(true);
-      setErrorBanner(null);
-      try {
-        const res = await googleSignIn();
-        tok = res?.accessToken || null;
-        setAccessToken(tok);
-      } catch (err: unknown) {
-        setErrorBanner(
-          err instanceof Error ? err.message : 'Google Sign-In was cancelled.'
-        );
-      } finally {
-        setIsLoggingIn(false);
+    const existingTok = accessToken || getCachedAccessToken();
+    if (existingTok) {
+      if (!accessToken) {
+        setAccessToken(existingTok);
       }
+      return existingTok;
     }
-    return tok;
+
+    setIsLoggingIn(true);
+    setErrorBanner(null);
+    try {
+      const res = await googleSignIn();
+      const tok = res?.accessToken || null;
+      setAccessToken(tok);
+      return tok;
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Google Sign-In was cancelled.'
+      );
+      return null;
+    } finally {
+      setIsLoggingIn(false);
+    }
   }, [accessToken]);
 
   const loadDriveFolders = useCallback(async (token: string) => {
@@ -236,6 +496,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
         { headers: { Authorization: `Bearer ${token}` } }
       );
       if (res.status === 401 || res.status === 403) {
+        clearCachedAccessToken();
         setAccessToken(null);
         throw new Error(
           'Google Drive session expired. Please sign in again to browse folders.'
@@ -261,7 +522,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
 
   const loadFolderAudioFiles = useCallback(
     async (folder: DriveFolderInfo, tokenOverride?: string) => {
-      const tok = tokenOverride || accessToken || (await getAccessToken());
+      const tok = tokenOverride || accessToken || getCachedAccessToken();
       if (!tok) {
         setErrorBanner('Please sign in with Google to browse Drive files.');
         return;
@@ -279,6 +540,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
           { headers: { Authorization: `Bearer ${tok}` } }
         );
         if (res.status === 401 || res.status === 403) {
+          clearCachedAccessToken();
           setAccessToken(null);
           throw new Error('Google Drive session expired. Please sign in again.');
         }
@@ -395,6 +657,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
     customEpisodeTitle?: string;
     showName?: string;
     saveOriginalToDrive: boolean;
+    delayMinutes?: number;
   }): Promise<PodcastPipelineJob> => {
     const uid = auth.currentUser?.uid || '';
     const jobId = `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -417,8 +680,10 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
         customEpisodeTitle: params.customEpisodeTitle,
         showName: params.showName,
         saveOriginalToDrive: params.saveOriginalToDrive,
+        delayMinutes: params.delayMinutes || 0,
         targetFolderId: 'root',
         outputFolderName: outputFolderName.trim() || 'PodCut Studio Library',
+        aiModelMode,
       }),
     });
     const data = await res.json();
@@ -488,6 +753,185 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
     }
   };
 
+  const handleOpenRssEpisodePicker = (
+    targetUrl: string,
+    prefetchedFeed: InspectedRssFeedResult | null = null,
+    overrideShowName?: string
+  ) => {
+    setErrorBanner(null);
+    if (overrideShowName !== undefined) {
+      setUrlShowName(overrideShowName);
+    }
+    setRssPickerFeedUrl(targetUrl);
+    setRssPickerInitialFeed(prefetchedFeed);
+    setShowRssPickerModal(true);
+
+    if (prefetchedFeed) {
+      void upsertSavedSourceFeed({
+        feedUrl: prefetchedFeed.feedUrl || targetUrl,
+        showName:
+          (overrideShowName ?? urlShowName).trim() ||
+          prefetchedFeed.showName ||
+          'Podcast RSS Feed',
+        feedDescription: prefetchedFeed.feedDescription,
+        episodeCount: prefetchedFeed.episodes.length,
+      });
+    }
+  };
+
+  const handleSaveCurrentRssUrlToLibrary = async () => {
+    if (parsedUrls.length !== 1) return;
+    const rawUrl = parsedUrls[0];
+    setIsSavingRssFeed(true);
+    setErrorBanner(null);
+    setFeedbackBanner(null);
+    try {
+      const res = await fetch('/api/rss/inspect', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: rawUrl }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.feed) {
+        throw new Error(
+          data.error || 'Could not verify that URL as a valid podcast RSS feed.'
+        );
+      }
+      const loaded = data.feed as InspectedRssFeedResult;
+      const effectiveShow =
+        urlShowName.trim() || loaded.showName || 'Podcast RSS Feed';
+      await upsertSavedSourceFeed({
+        feedUrl: loaded.feedUrl || rawUrl,
+        showName: effectiveShow,
+        feedDescription: loaded.feedDescription,
+        episodeCount: loaded.episodes.length,
+      });
+      if (!urlShowName.trim() && loaded.showName) {
+        setUrlShowName(loaded.showName);
+      }
+      setFeedbackBanner(
+        `Saved "${effectiveShow}" (${loaded.episodes.length} episodes) to your Saved Podcast RSS Feeds.`
+      );
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Failed to save RSS feed.'
+      );
+    } finally {
+      setIsSavingRssFeed(false);
+    }
+  };
+
+  const handlePrimaryUrlAction = async () => {
+    if (parsedUrls.length === 0) return;
+    if (parsedUrls.length === 1 && looksLikeRssFeedUrl(parsedUrls[0])) {
+      setIsInspectingRss(true);
+      setErrorBanner(null);
+      try {
+        const res = await fetch('/api/rss/inspect', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: parsedUrls[0] }),
+        });
+        const data = await res.json();
+        if (
+          res.ok &&
+          data.feed &&
+          Array.isArray(data.feed.episodes) &&
+          data.feed.episodes.length > 0
+        ) {
+          handleOpenRssEpisodePicker(
+            parsedUrls[0],
+            data.feed as InspectedRssFeedResult
+          );
+          return;
+        }
+      } catch {
+        // Fallback smoothly to single-URL scan confirmation
+      } finally {
+        setIsInspectingRss(false);
+      }
+    }
+    setShowUrlConfirmModal(true);
+  };
+
+  const activeSavedRssFeed = useMemo(() => {
+    const cleanTarget = rssPickerFeedUrl.trim();
+    if (!cleanTarget) return null;
+    const targetId = deriveSourceFeedId(cleanTarget);
+    return (
+      savedSourceFeeds.find(
+        (f) =>
+          f.sourceFeedId === targetId ||
+          f.feedUrl.trim().toLowerCase() === cleanTarget.toLowerCase()
+      ) || null
+    );
+  }, [rssPickerFeedUrl, savedSourceFeeds]);
+
+  const handleQueueSelectedRssEpisodes = async (params: {
+    episodes: RssFeedEpisodeCandidate[];
+    showName: string;
+    saveOriginalToDrive: boolean;
+    inspectedFeed?: InspectedRssFeedResult | null;
+  }) => {
+    if (params.episodes.length === 0) return;
+    const tok = await ensureDriveToken();
+    if (!tok) return;
+
+    setIsQueuingUrls(true);
+    setErrorBanner(null);
+    setFeedbackBanner(null);
+
+    try {
+      const firebaseIdToken = await getFirebaseIdToken();
+      let queuedCount = 0;
+      for (const ep of params.episodes) {
+        await queueSinglePipelineJob({
+          accessToken: tok,
+          firebaseIdToken,
+          inputType: 'url',
+          sourceUrl: ep.audioUrl,
+          showName: params.showName.trim() || undefined,
+          customEpisodeTitle: ep.title,
+          saveOriginalToDrive: params.saveOriginalToDrive,
+        });
+        queuedCount++;
+      }
+
+      const feedUrlToSave =
+        params.inspectedFeed?.feedUrl || rssPickerFeedUrl.trim();
+      if (feedUrlToSave) {
+        await upsertSavedSourceFeed({
+          feedUrl: feedUrlToSave,
+          showName:
+            params.showName.trim() ||
+            params.inspectedFeed?.showName ||
+            'Podcast RSS Feed',
+          feedDescription: params.inspectedFeed?.feedDescription,
+          episodeCount: params.inspectedFeed?.episodes.length,
+          processedEpisodeIds: params.episodes.map((e) => e.id),
+        });
+      }
+
+      setShowRssPickerModal(false);
+      setUrlInputText('');
+      setUrlEpisodeTitle('');
+      setFeedbackBanner(
+        `Queued ${queuedCount} RSS episode${
+          queuedCount === 1 ? '' : 's'
+        } from "${params.showName}" for 2-Stage Ad Detection (Saved Signatures → AI Scan).`
+      );
+      await fetchServerJobs();
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : 'Failed to queue selected RSS episodes.'
+      );
+    } finally {
+      setIsQueuingUrls(false);
+    }
+  };
+
   const handleConfirmQueueDriveFiles = async () => {
     setShowDriveQueueConfirmModal(false);
     const chosenFiles = folderFiles.filter((f) => selectedFileIds.has(f.id));
@@ -544,6 +988,86 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
     }
   };
 
+  const handleConfirmDeleteDriveFiles = async () => {
+    if (filesPendingDriveDelete.length === 0) return;
+    const tok = await ensureDriveToken();
+    if (!tok) return;
+
+    setIsDeletingDriveFiles(true);
+    setErrorBanner(null);
+    setFeedbackBanner(null);
+
+    const targets = [...filesPendingDriveDelete];
+    const deletedIds = new Set<string>();
+
+    try {
+      for (const file of targets) {
+        const patchRes = await fetch(
+          `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?supportsAllDrives=true`,
+          {
+            method: 'PATCH',
+            headers: {
+              Authorization: `Bearer ${tok}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ trashed: true }),
+          }
+        );
+
+        if (!patchRes.ok) {
+          const delRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(file.id)}?supportsAllDrives=true`,
+            {
+              method: 'DELETE',
+              headers: {
+                Authorization: `Bearer ${tok}`,
+              },
+            }
+          );
+
+          if (!delRes.ok) {
+            throw new Error(
+              `Could not remove "${file.name}" from Google Drive (${delRes.status}). Note: Google Drive only permits apps to delete files uploaded or created by this app.`
+            );
+          }
+        }
+
+        deletedIds.add(file.id);
+      }
+
+      setFolderFiles((prev) => prev.filter((f) => !deletedIds.has(f.id)));
+      setSelectedFileIds((prev) => {
+        const next = new Set(prev);
+        deletedIds.forEach((id) => next.delete(id));
+        return next;
+      });
+      setFilesPendingDriveDelete([]);
+
+      setFeedbackBanner(
+        deletedIds.size === 1
+          ? `Removed "${targets[0].name}" from Google Drive folder "${selectedFolder?.name || 'Drive'}".`
+          : `Removed ${deletedIds.size} selected files from Google Drive folder "${selectedFolder?.name || 'Drive'}".`
+      );
+    } catch (err: unknown) {
+      if (deletedIds.size > 0) {
+        setFolderFiles((prev) => prev.filter((f) => !deletedIds.has(f.id)));
+        setSelectedFileIds((prev) => {
+          const next = new Set(prev);
+          deletedIds.forEach((id) => next.delete(id));
+          return next;
+        });
+      }
+      setFilesPendingDriveDelete([]);
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : 'Failed to remove selected file(s) from Google Drive.'
+      );
+    } finally {
+      setIsDeletingDriveFiles(false);
+    }
+  };
+
   const handleResolvePausedJob = async (
     job: PodcastPipelineJob,
     action: 'save-as-is' | 'scrap'
@@ -587,7 +1111,11 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
     }
   };
 
-  const handleRerunJob = async (job: PodcastPipelineJob) => {
+  const handleRerunJob = async (
+    job: PodcastPipelineJob,
+    delayMinutes = 0,
+    replaceOldJobDoc = false
+  ) => {
     const tok = await ensureDriveToken();
     if (!tok) return;
     setRerunningJobId(job.jobId);
@@ -605,8 +1133,16 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
         episodeTitle: job.episodeTitle,
         showName: job.showName,
         saveOriginalToDrive: Boolean(job.saveOriginalToDrive),
+        delayMinutes,
       });
-      setFeedbackBanner(`Re-queued "${job.episodeTitle}" for a fresh scan.`);
+      if (replaceOldJobDoc) {
+        await deleteFirestorePodcastJob(job.jobId).catch(() => {});
+      }
+      setFeedbackBanner(
+        delayMinutes > 0
+          ? `Scheduled fresh retry for "${job.episodeTitle}" in ${delayMinutes} min.`
+          : `Re-queued "${job.episodeTitle}" for a fresh scan.`
+      );
       await fetchServerJobs();
     } catch (err: unknown) {
       setErrorBanner(
@@ -614,6 +1150,91 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
       );
     } finally {
       setRerunningJobId(null);
+    }
+  };
+
+  const handleDismissStalledJob = async (job: PodcastPipelineJob) => {
+    setResolvingJobId(job.jobId);
+    setErrorBanner(null);
+    setFeedbackBanner(null);
+    try {
+      await deleteFirestorePodcastJob(job.jobId);
+      setFeedbackBanner(`Dismissed interrupted job "${job.episodeTitle}".`);
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Could not dismiss job.'
+      );
+    } finally {
+      setResolvingJobId(null);
+    }
+  };
+
+  const handleRetryAiJob = async (
+    job: PodcastPipelineJob,
+    options: { delayMinutes?: number; cancelSchedule?: boolean }
+  ) => {
+    setRetryingJobId(job.jobId);
+    setErrorBanner(null);
+    setFeedbackBanner(null);
+    try {
+      const tok = options.cancelSchedule
+        ? getCachedAccessToken()
+        : await ensureDriveToken();
+      const firebaseIdToken = await getFirebaseIdToken();
+      const res = await fetch(
+        `/api/pipeline/jobs/${encodeURIComponent(job.jobId)}/retry-ai`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(tok ? { Authorization: `Bearer ${tok}` } : {}),
+          },
+          body: JSON.stringify({
+            delayMinutes: options.delayMinutes ?? 0,
+            cancelSchedule: Boolean(options.cancelSchedule),
+            firebaseIdToken: firebaseIdToken || undefined,
+            aiModelMode,
+          }),
+        }
+      );
+
+      if (res.status === 404 && !options.cancelSchedule) {
+        // Cached server recovery session expired — smoothly fall back to a fresh scheduled/immediate re-run
+        setRetryingJobId(null);
+        await handleRerunJob(job, options.delayMinutes ?? 0);
+        return;
+      }
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Could not update AI retry schedule.');
+      }
+
+      if (options.cancelSchedule) {
+        setFeedbackBanner(
+          `Cancelled scheduled AI retry for "${job.episodeTitle}".`
+        );
+      } else if ((options.delayMinutes ?? 0) > 0) {
+        const atStr = data.retryScheduledAt
+          ? ` (around ${formatClockTime(Number(data.retryScheduledAt))})`
+          : '';
+        setFeedbackBanner(
+          `Scheduled automatic AI retry for "${job.episodeTitle}" in ${options.delayMinutes} min${atStr} using cached episode audio.`
+        );
+      } else {
+        setFeedbackBanner(
+          `Resuming Stage 2 AI detection for "${job.episodeTitle}" now using cached episode audio.`
+        );
+      }
+      await fetchServerJobs();
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : 'Failed to schedule or start AI retry.'
+      );
+    } finally {
+      setRetryingJobId(null);
     }
   };
 
@@ -674,6 +1295,32 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
             `Published RSS feed "${result.feedTitle}" (${result.episodeCount} episode(s)).`
           );
         }}
+      />
+
+      {/* Interactive RSS Feed Episode Picker Modal */}
+      <RssEpisodePickerModal
+        isOpen={showRssPickerModal}
+        feedUrl={rssPickerFeedUrl}
+        initialFeed={rssPickerInitialFeed}
+        initialShowName={urlShowName}
+        initialSaveOriginal={urlSaveOriginal}
+        outputFolderName={outputFolderName}
+        isQueuing={isQueuingUrls}
+        savedFeed={activeSavedRssFeed}
+        onSaveFeedBookmark={async (loadedFeed, customShowName) => {
+          await upsertSavedSourceFeed({
+            feedUrl: loadedFeed.feedUrl || rssPickerFeedUrl,
+            showName: customShowName.trim() || loadedFeed.showName,
+            feedDescription: loadedFeed.feedDescription,
+            episodeCount: loadedFeed.episodes.length,
+          });
+        }}
+        onClose={() => setShowRssPickerModal(false)}
+        onFallbackSingleUrl={() => {
+          setShowRssPickerModal(false);
+          setShowUrlConfirmModal(true);
+        }}
+        onQueueEpisodes={handleQueueSelectedRssEpisodes}
       />
 
       {/* Explicit Confirmation Modal: Queue Podcast URLs */}
@@ -829,6 +1476,92 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
         </div>
       )}
 
+      {/* Explicit Confirmation Modal: Delete Selected Drive File(s) */}
+      {filesPendingDriveDelete.length > 0 && (
+        <div className="fixed inset-0 z-50 bg-[#120524]/92 backdrop-blur-sm overflow-y-auto overscroll-contain p-2.5 sm:p-4">
+          <div className="mx-auto my-2 sm:my-6 max-w-lg w-full rounded-xl bg-[#2e1450] border border-red-500/60 p-4 sm:p-6 space-y-4 shadow-2xl shadow-[#0e031c]/90 overflow-x-hidden">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="p-2 rounded-lg bg-red-500/15 border border-red-500/40 text-red-300">
+                  <Trash2 className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-display text-lg font-bold text-purple-50">
+                    Remove File{filesPendingDriveDelete.length === 1 ? '' : 's'}{' '}
+                    from Google Drive?
+                  </h3>
+                  <p className="text-xs text-purple-200/80 mt-1">
+                    Move {filesPendingDriveDelete.length} selected file
+                    {filesPendingDriveDelete.length === 1 ? '' : 's'} in{' '}
+                    <strong className="text-amber-300">
+                      {selectedFolder?.name || 'Google Drive'}
+                    </strong>{' '}
+                    to your Google Drive trash and remove{' '}
+                    {filesPendingDriveDelete.length === 1 ? 'it' : 'them'} from
+                    this folder list.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFilesPendingDriveDelete([])}
+                disabled={isDeletingDriveFiles}
+                className="min-w-[44px] min-h-[44px] rounded-lg bg-[#230e40] border border-[#532b88] text-purple-200 flex items-center justify-center shrink-0 disabled:opacity-50"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3.5 rounded-lg bg-[#17072b] border border-[#532b88] max-h-48 overflow-y-auto space-y-1.5 text-xs font-mono">
+              {filesPendingDriveDelete.map((file) => (
+                <div
+                  key={`del-confirm-${file.id}`}
+                  className="flex items-start justify-between gap-2 text-purple-100 bg-[#230e40]/80 border border-[#532b88] rounded px-2.5 py-1.5"
+                >
+                  <span className="break-all">{file.name}</span>
+                  <span className="text-[11px] text-purple-200/75 shrink-0 tabular-nums">
+                    {formatBytes(file.sizeBytes)}
+                  </span>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setFilesPendingDriveDelete([])}
+                disabled={isDeletingDriveFiles}
+                className="min-h-[44px] px-4 py-2 rounded-lg bg-[#3b1b66] hover:bg-[#4e2585] text-xs font-semibold text-purple-100 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmDeleteDriveFiles}
+                disabled={isDeletingDriveFiles}
+                className="min-h-[44px] px-4 py-2 rounded-lg bg-red-600 hover:bg-red-500 text-xs font-bold text-white flex items-center gap-1.5 disabled:opacity-50"
+              >
+                {isDeletingDriveFiles ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Removing from Drive...</span>
+                  </>
+                ) : (
+                  <>
+                    <Trash2 className="w-4 h-4" />
+                    <span>
+                      Remove {filesPendingDriveDelete.length} File
+                      {filesPendingDriveDelete.length === 1 ? '' : 's'} from
+                      Drive
+                    </span>
+                  </>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Top Workspace Control Bar */}
       <div className="p-5 sm:p-6 rounded-xl bg-[#2e1450] border border-[#532b88] space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
@@ -909,6 +1642,15 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
             </code>
           </span>
         </div>
+
+        {onAiModelModeChange && (
+          <div className="pt-3 border-t border-[#532b88]">
+            <AiModelModeToggle
+              mode={aiModelMode}
+              onChange={onAiModelModeChange}
+            />
+          </div>
+        )}
       </div>
 
       {/* Feedback & Error Banners */}
@@ -959,6 +1701,103 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
           </div>
 
           <div className="space-y-3">
+            {/* Saved Podcast RSS Feeds Quick Selector */}
+            <div className="p-3.5 rounded-xl bg-[#17072b] border border-[#532b88] space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-mono font-semibold text-amber-300">
+                  <Bookmark className="w-3.5 h-3.5 fill-current text-amber-400" />
+                  <span>
+                    Saved Podcast RSS Feeds ({savedSourceFeeds.length})
+                  </span>
+                </div>
+                <span className="text-[11px] font-mono text-purple-200/70">
+                  1-click episode picker
+                </span>
+              </div>
+
+              {savedSourceFeeds.length === 0 ? (
+                <p className="text-xs text-purple-200/70 leading-relaxed">
+                  No saved RSS feeds yet. Paste a podcast RSS feed URL below and
+                  click{' '}
+                  <strong className="text-amber-300">
+                    Browse &amp; Pick RSS Episodes
+                  </strong>{' '}
+                  or <strong className="text-amber-300">Save RSS Feed</strong>{' '}
+                  to bookmark shows here for 1-click episode selection.
+                </p>
+              ) : (
+                <div className="max-h-48 overflow-y-auto space-y-1.5 pr-0.5">
+                  {savedSourceFeeds.map((feed) => {
+                    const cleanedCount = feed.processedEpisodeIds?.length || 0;
+                    return (
+                      <div
+                        key={feed.sourceFeedId}
+                        className="flex items-center justify-between gap-2.5 px-3 py-2 rounded-lg bg-[#230e40] hover:bg-[#2e1450] border border-[#532b88] transition-colors"
+                      >
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleOpenRssEpisodePicker(
+                              feed.feedUrl,
+                              null,
+                              feed.showName
+                            )
+                          }
+                          disabled={isQueuingUrls || isInspectingRss}
+                          className="flex-1 min-w-0 text-left space-y-0.5"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs font-bold text-purple-50 truncate">
+                              {feed.showName}
+                            </span>
+                            {feed.episodeCount > 0 && (
+                              <span className="text-[10px] font-mono text-purple-200/75 tabular-nums">
+                                {feed.episodeCount} eps
+                              </span>
+                            )}
+                            {cleanedCount > 0 && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-mono font-semibold text-emerald-300 tabular-nums">
+                                {cleanedCount} queued
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] font-mono text-purple-200/60 truncate">
+                            {feed.feedUrl}
+                          </div>
+                        </button>
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleOpenRssEpisodePicker(
+                                feed.feedUrl,
+                                null,
+                                feed.showName
+                              )
+                            }
+                            disabled={isQueuingUrls || isInspectingRss}
+                            className="min-h-[36px] px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#140526] text-xs font-bold flex items-center gap-1 whitespace-nowrap"
+                          >
+                            <Rss className="w-3.5 h-3.5" />
+                            <span>Pick Episodes</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteSavedSourceFeed(feed)}
+                            aria-label={`Remove saved RSS feed ${feed.showName}`}
+                            className="min-w-[36px] min-h-[36px] rounded-lg bg-[#17072b] hover:bg-red-950/70 border border-[#532b88] hover:border-red-700 text-purple-200/75 hover:text-red-200 flex items-center justify-center transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
             <div className="space-y-1">
               <label className="block text-xs font-mono text-purple-200/80">
                 Episode Audio URL, RSS Feed, or Podcast Share Link (one per line
@@ -968,7 +1807,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                 rows={3}
                 value={urlInputText}
                 onChange={(e) => setUrlInputText(e.target.value)}
-                placeholder="https://example.com/episode.mp3&#10;https://podcasts.apple.com/..."
+                placeholder="https://example.com/episode.mp3&#10;https://feeds.megaphone.fm/..."
                 className="w-full px-3 py-2.5 rounded-lg bg-[#17072b] border border-[#6b35b3] text-sm font-mono text-purple-50 placeholder:text-purple-300/50 focus:outline-none focus:border-amber-500"
               />
             </div>
@@ -1010,28 +1849,72 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
               <span>Also upload unedited original audio copy to Drive</span>
             </label>
 
-            <button
-              type="button"
-              onClick={() => setShowUrlConfirmModal(true)}
-              disabled={parsedUrls.length === 0 || isQueuingUrls}
-              className="w-full min-h-[48px] px-4 py-3 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-45 text-[#140526] text-sm font-bold flex items-center justify-center gap-2 transition-colors"
-            >
-              {isQueuingUrls ? (
-                <>
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  <span>Queuing Podcast URL(s)...</span>
-                </>
-              ) : (
-                <>
-                  <Scissors className="w-4 h-4" />
-                  <span>
-                    {parsedUrls.length > 1
-                      ? `Clean ${parsedUrls.length} Podcast URLs`
-                      : 'Scan & Clean Podcast URL'}
-                  </span>
-                </>
-              )}
-            </button>
+            <div className="flex flex-col sm:flex-row flex-wrap gap-2.5">
+              <button
+                type="button"
+                onClick={() => void handlePrimaryUrlAction()}
+                disabled={
+                  parsedUrls.length === 0 || isQueuingUrls || isInspectingRss
+                }
+                className="flex-1 min-h-[48px] px-4 py-3 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-45 text-[#140526] text-sm font-bold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+              >
+                {isInspectingRss ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Reading RSS Feed...</span>
+                  </>
+                ) : isQueuingUrls ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                    <span>Queuing Podcast URL(s)...</span>
+                  </>
+                ) : (
+                  <>
+                    <Scissors className="w-4 h-4" />
+                    <span>
+                      {parsedUrls.length > 1
+                        ? `Clean ${parsedUrls.length} Podcast URLs`
+                        : parsedUrls.length === 1 &&
+                          looksLikeRssFeedUrl(parsedUrls[0])
+                        ? 'Browse & Pick RSS Episodes'
+                        : 'Scan & Clean Podcast URL'}
+                    </span>
+                  </>
+                )}
+              </button>
+
+              {parsedUrls.length === 1 &&
+                !looksLikeDirectAudioUrl(parsedUrls[0]) && (
+                  <>
+                    {!looksLikeRssFeedUrl(parsedUrls[0]) && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenRssEpisodePicker(parsedUrls[0])}
+                        disabled={isQueuingUrls || isInspectingRss}
+                        className="min-h-[48px] px-3.5 py-3 rounded-lg bg-[#230e40] hover:bg-[#3b1b66] disabled:opacity-45 border border-[#6b35b3] text-purple-100 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Rss className="w-4 h-4 text-amber-400" />
+                        <span>Browse RSS Episodes</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveCurrentRssUrlToLibrary()}
+                      disabled={
+                        isSavingRssFeed || isQueuingUrls || isInspectingRss
+                      }
+                      className="min-h-[48px] px-3.5 py-3 rounded-lg bg-[#230e40] hover:bg-[#3b1b66] disabled:opacity-45 border border-[#6b35b3] text-amber-300 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                    >
+                      {isSavingRssFeed ? (
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <Bookmark className="w-4 h-4" />
+                      )}
+                      <span>Save RSS Feed</span>
+                    </button>
+                  </>
+                )}
+            </div>
           </div>
         </div>
 
@@ -1080,6 +1963,11 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
               >
                 {isLoggingIn ? 'Connecting...' : 'Sign in with Google Drive'}
               </button>
+              {errorBanner && (
+                <p className="text-xs text-red-200 bg-red-950/60 border border-red-800 rounded-lg px-3 py-2 text-left">
+                  {errorBanner}
+                </p>
+              )}
             </div>
           ) : (
             <div className="space-y-3">
@@ -1162,6 +2050,65 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                     </div>
                   </div>
 
+                  {selectedFileIds.size > 0 && (
+                    <div className="p-3 rounded-xl bg-[#17072b] border border-amber-500/45 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px] font-mono text-amber-300">
+                        <span className="font-semibold">
+                          Selected File
+                          {selectedFileIds.size === 1 ? '' : 's'} (
+                          {selectedFileIds.size})
+                        </span>
+                        <span className="text-purple-200/75">
+                          Full filename view
+                        </span>
+                      </div>
+                      <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
+                        {folderFiles
+                          .filter((f) => selectedFileIds.has(f.id))
+                          .map((file) => (
+                            <div
+                              key={`sel-info-${file.id}`}
+                              className="flex items-start justify-between gap-2.5 text-xs text-purple-50 bg-[#230e40]/90 border border-[#532b88] rounded-lg px-2.5 py-1.5"
+                            >
+                              <div className="flex items-start gap-2 min-w-0 flex-1">
+                                <FileAudio className="w-3.5 h-3.5 text-amber-400 shrink-0 mt-1" />
+                                <div className="min-w-0 flex-1">
+                                  <div className="font-mono break-all leading-snug">
+                                    {file.name}
+                                  </div>
+                                  <div className="text-[11px] font-mono text-purple-200/75 tabular-nums mt-0.5">
+                                    {formatBytes(file.sizeBytes)}
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setFilesPendingDriveDelete([file])
+                                  }
+                                  disabled={isDeletingDriveFiles}
+                                  title={`Remove "${file.name}" from Google Drive`}
+                                  className="px-2 py-1 rounded-md bg-red-950/70 hover:bg-red-900/80 border border-red-700/70 text-[11px] font-semibold text-red-200 inline-flex items-center gap-1 transition-colors"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                  <span>Remove</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => toggleSelectFile(file.id)}
+                                  title="Unselect file"
+                                  className="p-1 rounded-md bg-[#17072b] hover:bg-[#3b1b66] border border-[#532b88] text-purple-200 transition-colors"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+
                   {isLoadingFiles ? (
                     <div className="p-6 rounded-xl bg-[#17072b] border border-[#532b88] text-center">
                       <Loader2 className="w-5 h-5 animate-spin text-amber-400 mx-auto" />
@@ -1178,6 +2125,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                         return (
                           <label
                             key={file.id}
+                            title={file.name}
                             className={`flex items-center gap-3 px-3.5 py-2.5 min-h-[48px] cursor-pointer transition-colors ${
                               checked
                                 ? 'bg-amber-500/10'
@@ -1222,29 +2170,51 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                     </label>
                   </div>
 
-                  <button
-                    type="button"
-                    onClick={() => setShowDriveQueueConfirmModal(true)}
-                    disabled={
-                      selectedFileIds.size === 0 || isQueuingDriveFiles
-                    }
-                    className="w-full min-h-[48px] px-4 py-3 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-45 text-[#140526] text-sm font-bold flex items-center justify-center gap-2 transition-colors"
-                  >
-                    {isQueuingDriveFiles ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Queuing Selected Files...</span>
-                      </>
-                    ) : (
-                      <>
-                        <Scissors className="w-4 h-4" />
+                  <div className="flex flex-col sm:flex-row items-stretch gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowDriveQueueConfirmModal(true)}
+                      disabled={
+                        selectedFileIds.size === 0 || isQueuingDriveFiles
+                      }
+                      className="flex-1 min-h-[48px] px-4 py-3 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-45 text-[#140526] text-sm font-bold flex items-center justify-center gap-2 transition-colors"
+                    >
+                      {isQueuingDriveFiles ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Queuing Selected Files...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Scissors className="w-4 h-4" />
+                          <span>
+                            Queue {selectedFileIds.size} Selected Episode
+                            {selectedFileIds.size === 1 ? '' : 's'}
+                          </span>
+                        </>
+                      )}
+                    </button>
+
+                    {selectedFileIds.size > 0 && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setFilesPendingDriveDelete(
+                            folderFiles.filter((f) =>
+                              selectedFileIds.has(f.id)
+                            )
+                          )
+                        }
+                        disabled={isDeletingDriveFiles || isQueuingDriveFiles}
+                        className="min-h-[48px] px-4 py-3 rounded-lg bg-red-950/70 hover:bg-red-900/80 disabled:opacity-45 border border-red-700/70 text-red-200 text-xs font-semibold flex items-center justify-center gap-2 transition-colors shrink-0"
+                      >
+                        <Trash2 className="w-4 h-4" />
                         <span>
-                          Queue {selectedFileIds.size} Selected Episode
-                          {selectedFileIds.size === 1 ? '' : 's'}
+                          Remove from Drive ({selectedFileIds.size})
                         </span>
-                      </>
+                      </button>
                     )}
-                  </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -1283,24 +2253,59 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
         ) : (
           <div className="space-y-3.5">
             {mergedJobs.map((job) => {
-              const isAwaitingReview = job.status === 'awaiting_ad_review';
-              const isRecovery = Boolean(job.recoveryAvailable);
+              const isStalledOrphan = Boolean(
+                serverJobsLoaded &&
+                  !serverJobIds.has(job.jobId) &&
+                  (job.status === 'queued' ||
+                    job.status === 'running' ||
+                    job.status === 'awaiting_ad_review')
+              );
+              const isAwaitingReview =
+                job.status === 'awaiting_ad_review' && !isStalledOrphan;
+              const isRecovery = Boolean(job.recoveryAvailable) && !isStalledOrphan;
+              const isScheduledRetry = Boolean(
+                !isStalledOrphan &&
+                  typeof job.retryScheduledAt === 'number' &&
+                  job.retryScheduledAt > nowMs
+              );
+              const isHighDemand =
+                Boolean(job.isHighDemandError) ||
+                looksLikeHighDemandError(job.errorMessage) ||
+                looksLikeHighDemandError(job.stage);
               const isRunning =
-                job.status === 'queued' ||
-                (job.status === 'running' && !isRecovery);
+                !isStalledOrphan &&
+                ((job.status === 'queued' && !isScheduledRetry) ||
+                  (job.status === 'running' &&
+                    !isRecovery &&
+                    !isScheduledRetry));
               const isCompleted = job.status === 'completed';
               const isFailed = job.status === 'failed';
               const isResolving = resolvingJobId === job.jobId;
               const isRerunning = rerunningJobId === job.jobId;
+              const isRetrying = retryingJobId === job.jobId;
 
               const statusBadge = isAwaitingReview
                 ? {
                     text: 'Flagged Ads Ready',
                     cls: 'bg-amber-500/20 border-amber-400 text-amber-300',
                   }
+                : isScheduledRetry
+                ? {
+                    text: 'Retry Scheduled',
+                    cls: 'bg-amber-500/20 border-amber-400 text-amber-200',
+                  }
+                : isStalledOrphan
+                ? {
+                    text: isHighDemand
+                      ? 'Interrupted · High Demand'
+                      : 'Session Interrupted',
+                    cls: 'bg-orange-500/20 border-orange-400 text-orange-200',
+                  }
                 : isRecovery
                 ? {
-                    text: 'AI Recovery Needed',
+                    text: isHighDemand
+                      ? 'AI High Demand · Paused'
+                      : 'AI Recovery Needed',
                     cls: 'bg-orange-500/20 border-orange-400 text-orange-200',
                   }
                 : isRunning
@@ -1315,7 +2320,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                   }
                 : isFailed
                 ? {
-                    text: 'Failed',
+                    text: isHighDemand ? 'Failed · High Demand' : 'Failed',
                     cls: 'bg-red-500/20 border-red-400 text-red-200',
                   }
                 : {
@@ -1327,8 +2332,10 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                 <div
                   key={job.jobId}
                   className={`p-4 rounded-xl bg-[#17072b] border space-y-3 ${
-                    isAwaitingReview
+                    isAwaitingReview || isScheduledRetry
                       ? 'border-amber-400/80 shadow-lg shadow-amber-950/30'
+                      : isStalledOrphan
+                      ? 'border-orange-500/60'
                       : 'border-[#532b88]'
                   }`}
                 >
@@ -1341,6 +2348,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                           {isRunning && (
                             <Loader2 className="w-3 h-3 animate-spin" />
                           )}
+                          {isScheduledRetry && <Clock className="w-3 h-3" />}
                           <span>{statusBadge.text}</span>
                         </span>
                         {job.showName && (
@@ -1352,9 +2360,15 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                       <h4 className="font-display text-base font-bold text-purple-50 break-words">
                         {job.episodeTitle}
                       </h4>
-                      <p className="text-xs text-purple-200/80 break-words">
-                        {job.stage}
-                      </p>
+                      {(!isRunning &&
+                        !isAwaitingReview &&
+                        !isRecovery &&
+                        !isScheduledRetry) ||
+                      isStalledOrphan ? (
+                        <p className="text-xs text-purple-200/80 break-words">
+                          {job.stage}
+                        </p>
+                      ) : null}
                     </div>
 
                     {/* Prominent Stage 3 Review Action */}
@@ -1375,6 +2389,22 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                       </button>
                     )}
                   </div>
+
+                  {/* Detailed Live Stepper, Weighted Progress Bar & Step Timer */}
+                  {(isRunning ||
+                    isAwaitingReview ||
+                    isRecovery ||
+                    isScheduledRetry) &&
+                    !isStalledOrphan && (
+                      <JobProgressTracker
+                        job={job}
+                        nowMs={nowMs}
+                        isRunning={isRunning}
+                        isAwaitingReview={isAwaitingReview}
+                        isRecovery={isRecovery}
+                        isScheduledRetry={isScheduledRetry}
+                      />
+                    )}
 
                   {/* Metrics Row */}
                   {(job.originalDurationSec ||
@@ -1441,44 +2471,199 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                       </div>
                     )}
 
-                  {/* Error Detail */}
+                  {/* Error / Pause Detail */}
                   {job.errorMessage && (
-                    <div className="p-2.5 rounded-lg bg-red-950/60 border border-red-800/80 text-xs text-red-200">
+                    <div
+                      className={`p-2.5 rounded-lg border text-xs ${
+                        isRecovery && isHighDemand
+                          ? 'bg-amber-950/45 border-amber-500/50 text-amber-100'
+                          : 'bg-red-950/60 border-red-800/80 text-red-200'
+                      }`}
+                    >
                       {job.errorMessage}
                     </div>
                   )}
 
-                  {/* AI Recovery Actions */}
-                  {isRecovery && (
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          handleResolvePausedJob(job, 'save-as-is')
-                        }
-                        disabled={isResolving}
-                        className="min-h-[44px] px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#140526] text-xs font-bold flex items-center gap-1.5"
-                      >
-                        {isResolving ? (
-                          <Loader2 className="w-4 h-4 animate-spin" />
-                        ) : (
-                          <HardDrive className="w-4 h-4" />
-                        )}
-                        <span>Save As-Is to Drive</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleResolvePausedJob(job, 'scrap')}
-                        disabled={isResolving}
-                        className="min-h-[44px] px-3.5 py-2 rounded-lg bg-red-950/60 hover:bg-red-900/70 border border-red-800/80 text-red-200 text-xs font-semibold flex items-center gap-1.5"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                        <span>Scrap Job</span>
-                      </button>
+                  {/* Active Scheduled Retry Countdown Banner */}
+                  {isScheduledRetry &&
+                    typeof job.retryScheduledAt === 'number' && (
+                      <div className="p-3 rounded-lg bg-amber-950/50 border border-amber-500/60 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-amber-100">
+                          <div className="flex items-center gap-2 font-semibold">
+                            <Clock className="w-4 h-4 text-amber-400 shrink-0" />
+                            <span className="tabular-nums">
+                              Auto-retrying in{' '}
+                              <strong className="text-amber-300">
+                                {formatCountdown(job.retryScheduledAt, nowMs)}
+                              </strong>{' '}
+                              ({formatClockTime(job.retryScheduledAt)})
+                            </span>
+                          </div>
+                          <span className="font-mono text-[11px] text-purple-200/80">
+                            Runs automatically on server
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleRetryAiJob(job, { delayMinutes: 0 })
+                            }
+                            disabled={isRetrying || isResolving}
+                            className="min-h-[44px] px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#140526] text-xs font-bold flex items-center gap-1.5"
+                          >
+                            {isRetrying ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <Play className="w-4 h-4 fill-current" />
+                            )}
+                            <span>Retry Now</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleRetryAiJob(job, { cancelSchedule: true })
+                            }
+                            disabled={isRetrying || isResolving}
+                            className="min-h-[44px] px-3.5 py-2 rounded-lg bg-[#230e40] hover:bg-[#3b1b66] border border-[#6b35b3] text-purple-100 text-xs font-semibold flex items-center gap-1.5"
+                          >
+                            <X className="w-4 h-4" />
+                            <span>Cancel Schedule</span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                  {/* Stalled / Interrupted Pre-Restart Job Recovery Actions */}
+                  {isStalledOrphan && (
+                    <div className="p-3 rounded-lg bg-[#230e40]/85 border border-orange-500/50 space-y-2.5">
+                      <p className="text-xs font-mono text-purple-200/90">
+                        Previous server session ended before this episode
+                        finished. Start a fresh retry now or schedule it for
+                        later:
+                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleRerunJob(job, 0, true)}
+                          disabled={isRerunning || isResolving}
+                          className="min-h-[44px] px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#140526] text-xs font-bold flex items-center gap-1.5"
+                        >
+                          {isRerunning ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <RotateCcw className="w-4 h-4" />
+                          )}
+                          <span>Retry Now</span>
+                        </button>
+                        {RETRY_DELAY_PRESETS.map((mins) => (
+                          <button
+                            key={mins}
+                            type="button"
+                            onClick={() => handleRerunJob(job, mins, true)}
+                            disabled={isRerunning || isResolving}
+                            className="min-h-[44px] px-3 py-2 rounded-lg bg-[#17072b] hover:bg-[#3b1b66] border border-[#6b35b3] text-purple-100 text-xs font-mono font-semibold flex items-center gap-1.5 tabular-nums"
+                          >
+                            <Clock className="w-3.5 h-3.5 text-amber-400" />
+                            <span>In {mins}m</span>
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => handleDismissStalledJob(job)}
+                          disabled={isRerunning || isResolving}
+                          className="min-h-[44px] px-3 py-2 rounded-lg bg-red-950/60 hover:bg-red-900/70 border border-red-800/80 text-red-200 text-xs font-semibold flex items-center gap-1.5 ml-auto"
+                        >
+                          {isResolving ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <Trash2 className="w-4 h-4" />
+                          )}
+                          <span>Dismiss</span>
+                        </button>
+                      </div>
                     </div>
                   )}
 
-                  {/* Completed Output Links + Re-run */}
+                  {/* AI Recovery Actions (Retry Now, Schedule Later, Save As-Is, Scrap) */}
+                  {isRecovery && (
+                    <div className="space-y-2.5 pt-1">
+                      <div className="p-3 rounded-lg bg-[#230e40]/85 border border-[#532b88] space-y-2">
+                        <div className="text-xs font-mono text-purple-200/90 flex flex-wrap items-center justify-between gap-2">
+                          <span>
+                            Audio is cached on the server — retry AI without
+                            re-downloading:
+                          </span>
+                          {typeof job.retryAttemptCount === 'number' &&
+                            job.retryAttemptCount > 0 && (
+                              <span className="text-amber-300 tabular-nums">
+                                Retries tried: {job.retryAttemptCount}
+                              </span>
+                            )}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleRetryAiJob(job, { delayMinutes: 0 })
+                            }
+                            disabled={isRetrying || isResolving}
+                            className="min-h-[44px] px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#140526] text-xs font-bold flex items-center gap-1.5"
+                          >
+                            {isRetrying ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <RotateCcw className="w-4 h-4" />
+                            )}
+                            <span>Retry AI Now</span>
+                          </button>
+                          {RETRY_DELAY_PRESETS.map((mins) => (
+                            <button
+                              key={mins}
+                              type="button"
+                              onClick={() =>
+                                handleRetryAiJob(job, { delayMinutes: mins })
+                              }
+                              disabled={isRetrying || isResolving}
+                              className="min-h-[44px] px-3 py-2 rounded-lg bg-[#17072b] hover:bg-[#3b1b66] border border-[#6b35b3] text-purple-100 text-xs font-mono font-semibold flex items-center gap-1.5 tabular-nums"
+                            >
+                              <Clock className="w-3.5 h-3.5 text-amber-400" />
+                              <span>In {mins}m</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            handleResolvePausedJob(job, 'save-as-is')
+                          }
+                          disabled={isResolving || isRetrying}
+                          className="min-h-[44px] px-3.5 py-2 rounded-lg bg-[#230e40] hover:bg-[#3b1b66] border border-[#6b35b3] text-purple-100 text-xs font-semibold flex items-center gap-1.5"
+                        >
+                          {isResolving ? (
+                            <Loader2 className="w-4 h-4 animate-spin" />
+                          ) : (
+                            <HardDrive className="w-4 h-4 text-amber-400" />
+                          )}
+                          <span>Save As-Is to Drive</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleResolvePausedJob(job, 'scrap')}
+                          disabled={isResolving || isRetrying}
+                          className="min-h-[44px] px-3.5 py-2 rounded-lg bg-red-950/60 hover:bg-red-900/70 border border-red-800/80 text-red-200 text-xs font-semibold flex items-center gap-1.5"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                          <span>Scrap Job</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Completed Output Links + Re-run / Scheduled Retry for Failed Jobs */}
                   {(isCompleted || isFailed) && (
                     <div className="flex flex-wrap items-center gap-2 pt-1">
                       {job.cleanDriveFileLink && (
@@ -1517,9 +2702,22 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                           <ExternalLink className="w-3.5 h-3.5" />
                         </a>
                       )}
+                      {isFailed &&
+                        [15, 30, 60].map((mins) => (
+                          <button
+                            key={mins}
+                            type="button"
+                            onClick={() => handleRerunJob(job, mins)}
+                            disabled={isRerunning}
+                            className="min-h-[44px] px-3 py-2 rounded-lg bg-[#230e40] hover:bg-[#3b1b66] border border-[#6b35b3] text-purple-100 text-xs font-mono font-semibold inline-flex items-center gap-1.5 tabular-nums"
+                          >
+                            <Clock className="w-3.5 h-3.5 text-amber-400" />
+                            <span>Retry in {mins}m</span>
+                          </button>
+                        ))}
                       <button
                         type="button"
-                        onClick={() => handleRerunJob(job)}
+                        onClick={() => handleRerunJob(job, 0)}
                         disabled={isRerunning}
                         className="min-h-[44px] px-3.5 py-2 rounded-lg bg-[#230e40] hover:bg-[#3b1b66] border border-[#6b35b3] text-purple-100 text-xs font-semibold inline-flex items-center gap-1.5 ml-auto"
                       >
