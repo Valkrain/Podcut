@@ -47,6 +47,7 @@ service cloud.firestore {
         'status',
         'stage',
         'showName',
+        'artworkUrl',
         'episodeTitle',
         'originalFileName',
         'saveOriginalToDrive',
@@ -100,6 +101,7 @@ service cloud.firestore {
       data.updatedAt is timestamp &&
       (!('driveFileId' in data) || (data.driveFileId is string && data.driveFileId.size() <= 256)) &&
       (!('showName' in data) || (data.showName is string && data.showName.size() <= 300)) &&
+      (!('artworkUrl' in data) || (data.artworkUrl is string && data.artworkUrl.size() <= 1024)) &&
       (!('originalFileName' in data) || (data.originalFileName is string && data.originalFileName.size() <= 300)) &&
       (!('cleanDriveFileId' in data) || (data.cleanDriveFileId is string && data.cleanDriveFileId.size() <= 256)) &&
       (!('cleanDriveFileLink' in data) || (data.cleanDriveFileLink is string && data.cleanDriveFileLink.size() <= 1024)) &&
@@ -297,6 +299,7 @@ service cloud.firestore {
         'feedUrl',
         'showName',
         'feedDescription',
+        'artworkUrl',
         'episodeCount',
         'processedEpisodeIds',
         'lastBrowsedAt',
@@ -311,6 +314,7 @@ service cloud.firestore {
       data.showName is string && data.showName.size() >= 1 && data.showName.size() <= 300 &&
       data.episodeCount is number && data.episodeCount >= 0 && data.episodeCount <= 100000 &&
       (!('feedDescription' in data) || (data.feedDescription is string && data.feedDescription.size() <= 1000)) &&
+      (!('artworkUrl' in data) || (data.artworkUrl is string && data.artworkUrl.size() <= 1024)) &&
       (!('processedEpisodeIds' in data) || (
         data.processedEpisodeIds is list &&
         data.processedEpisodeIds.size() <= 100 &&
@@ -438,6 +442,7 @@ service cloud.firestore {
             'status',
             'stage',
             'showName',
+            'artworkUrl',
             'episodeTitle',
             'originalFileName',
             'showDriveFolderLink',
@@ -462,6 +467,7 @@ service cloud.firestore {
             'status',
             'stage',
             'showName',
+            'artworkUrl',
             'episodeTitle',
             'originalFileName',
             'cleanDriveFileId',
@@ -616,6 +622,7 @@ service cloud.firestore {
           'feedUrl',
           'showName',
           'feedDescription',
+          'artworkUrl',
           'episodeCount',
           'processedEpisodeIds',
           'lastBrowsedAt',

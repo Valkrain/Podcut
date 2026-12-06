@@ -33,7 +33,9 @@ import {
   normalizeDriveDirectDownloadUrl,
   triggerOpmlDownload,
 } from '../utils/opmlExport';
+import { seedShowArtworkCache } from '../utils/showArtwork';
 import { RssExportModal } from './RssExportModal';
+import { ShowArtworkThumb } from './ShowArtworkThumb';
 
 interface RssFeedsPanelProps {
   outputFolderName: string;
@@ -87,6 +89,11 @@ export const RssFeedsPanel: React.FC<RssFeedsPanelProps> = ({
       return;
     }
     const unsub = subscribeToUserCustomRssFeeds(user.uid, (list) => {
+      list.forEach((f) => {
+        if (f.artworkUrl) {
+          seedShowArtworkCache(f.folderName || f.title, f.artworkUrl);
+        }
+      });
       setFeeds(list);
     });
     return () => unsub();
@@ -571,34 +578,42 @@ export const RssFeedsPanel: React.FC<RssFeedsPanelProps> = ({
                   className="p-4 rounded-xl bg-[#17072b] border border-[#532b88] space-y-3"
                 >
                   <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <h4 className="font-display text-base font-bold text-purple-50 break-words">
-                          {feed.title}
-                        </h4>
-                        <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-[11px] text-amber-300">
-                          {feed.episodeCount} episode
-                          {feed.episodeCount === 1 ? '' : 's'}
-                        </span>
-                        <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-[11px] text-purple-200">
-                          {feed.selectionMode === 'folder'
-                            ? 'Auto-Sync Folder'
-                            : 'Picked Files'}
-                        </span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono text-purple-200/80">
-                        <span className="inline-flex items-center gap-1">
-                          <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
-                          <span>{feed.folderName}</span>
-                        </span>
-                        <span>·</span>
-                        <span>{feed.category || 'Podcast'}</span>
-                        {feed.author && (
-                          <>
-                            <span>·</span>
-                            <span>{feed.author}</span>
-                          </>
-                        )}
+                    <div className="flex items-start gap-3 min-w-0">
+                      <ShowArtworkThumb
+                        showName={feed.folderName || feed.title}
+                        explicitUrl={feed.artworkUrl}
+                        size="md"
+                        fallbackKind="rss"
+                      />
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h4 className="font-display text-base font-bold text-purple-50 break-words">
+                            {feed.title}
+                          </h4>
+                          <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-[11px] text-amber-300">
+                            {feed.episodeCount} episode
+                            {feed.episodeCount === 1 ? '' : 's'}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-[11px] text-purple-200">
+                            {feed.selectionMode === 'folder'
+                              ? 'Auto-Sync Folder'
+                              : 'Picked Files'}
+                          </span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-mono text-purple-200/80">
+                          <span className="inline-flex items-center gap-1">
+                            <FolderOpen className="w-3.5 h-3.5 text-amber-400" />
+                            <span>{feed.folderName}</span>
+                          </span>
+                          <span>·</span>
+                          <span>{feed.category || 'Podcast'}</span>
+                          {feed.author && (
+                            <>
+                              <span>·</span>
+                              <span>{feed.author}</span>
+                            </>
+                          )}
+                        </div>
                       </div>
                     </div>
 

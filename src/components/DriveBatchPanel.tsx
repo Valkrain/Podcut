@@ -48,11 +48,13 @@ import {
   subscribeToUserPodcastJobs,
   subscribeToUserSavedSourceFeeds,
 } from '../utils/googleAuth';
+import { seedShowArtworkCache } from '../utils/showArtwork';
 import { AiModelModeToggle } from './AiModelModeToggle';
 import { ClearLibraryModal } from './ClearLibraryModal';
 import { JobProgressTracker } from './JobProgressTracker';
 import { RssEpisodePickerModal } from './RssEpisodePickerModal';
 import { RssExportModal } from './RssExportModal';
+import { ShowArtworkThumb } from './ShowArtworkThumb';
 import { Stage3AdReviewModal } from './Stage3AdReviewModal';
 
 interface DriveBatchPanelProps {
@@ -214,6 +216,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
   const [serverJobsLoaded, setServerJobsLoaded] = useState<boolean>(false);
   const [resolvingJobId, setResolvingJobId] = useState<string | null>(null);
   const [rerunningJobId, setRerunningJobId] = useState<string | null>(null);
+  const [recuttingJobId, setRecuttingJobId] = useState<string | null>(null);
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
@@ -273,6 +276,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
       feedUrl: string;
       showName: string;
       feedDescription?: string;
+      artworkUrl?: string;
       episodeCount?: number;
       processedEpisodeIds?: string[];
     }) => {
@@ -280,6 +284,9 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
       if (!cleanUrl) return;
       const sourceFeedId = deriveSourceFeedId(cleanUrl);
       const safeShowName = params.showName.trim() || 'Podcast RSS Feed';
+      if (params.artworkUrl) {
+        seedShowArtworkCache(safeShowName, params.artworkUrl);
+      }
 
       setSavedSourceFeeds((prev) => {
         const existing = prev.find(
@@ -300,6 +307,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
           showName: safeShowName,
           feedDescription:
             params.feedDescription ?? existing?.feedDescription,
+          artworkUrl: params.artworkUrl ?? existing?.artworkUrl,
           episodeCount:
             typeof params.episodeCount === 'number'
               ? params.episodeCount
@@ -327,6 +335,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
           feedUrl: cleanUrl,
           showName: safeShowName,
           feedDescription: params.feedDescription,
+          artworkUrl: params.artworkUrl,
           episodeCount: params.episodeCount,
           processedEpisodeIds: params.processedEpisodeIds,
         }).catch(() => {});
@@ -393,6 +402,19 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
       b.jobId.localeCompare(a.jobId)
     );
   }, [firestoreJobs, serverJobs, user?.uid]);
+
+  useEffect(() => {
+    for (const feed of savedSourceFeeds) {
+      if (feed.artworkUrl) {
+        seedShowArtworkCache(feed.showName, feed.artworkUrl);
+      }
+    }
+    for (const job of mergedJobs) {
+      if (job.showName && job.artworkUrl) {
+        seedShowArtworkCache(job.showName, job.artworkUrl);
+      }
+    }
+  }, [savedSourceFeeds, mergedJobs]);
 
   const hasActiveJobs = useMemo(
     () =>
@@ -656,6 +678,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
     episodeTitle?: string;
     customEpisodeTitle?: string;
     showName?: string;
+    artworkUrl?: string;
     saveOriginalToDrive: boolean;
     delayMinutes?: number;
   }): Promise<PodcastPipelineJob> => {
@@ -679,6 +702,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
         episodeTitle: params.episodeTitle,
         customEpisodeTitle: params.customEpisodeTitle,
         showName: params.showName,
+        artworkUrl: params.artworkUrl,
         saveOriginalToDrive: params.saveOriginalToDrive,
         delayMinutes: params.delayMinutes || 0,
         targetFolderId: 'root',
@@ -698,6 +722,8 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
         inputType: startedJob.inputType,
         sourceUrl: startedJob.sourceUrl,
         driveFileId: startedJob.driveFileId,
+        showName: startedJob.showName,
+        artworkUrl: startedJob.artworkUrl || params.artworkUrl,
         episodeTitle: startedJob.episodeTitle,
         saveOriginalToDrive: startedJob.saveOriginalToDrive,
         stage: startedJob.stage,
@@ -774,6 +800,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
           prefetchedFeed.showName ||
           'Podcast RSS Feed',
         feedDescription: prefetchedFeed.feedDescription,
+        artworkUrl: prefetchedFeed.artworkUrl,
         episodeCount: prefetchedFeed.episodes.length,
       });
     }
@@ -804,6 +831,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
         feedUrl: loaded.feedUrl || rawUrl,
         showName: effectiveShow,
         feedDescription: loaded.feedDescription,
+        artworkUrl: loaded.artworkUrl,
         episodeCount: loaded.episodes.length,
       });
       if (!urlShowName.trim() && loaded.showName) {
@@ -884,6 +912,8 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
     try {
       const firebaseIdToken = await getFirebaseIdToken();
       let queuedCount = 0;
+      const feedArtwork =
+        params.inspectedFeed?.artworkUrl || activeSavedRssFeed?.artworkUrl;
       for (const ep of params.episodes) {
         await queueSinglePipelineJob({
           accessToken: tok,
@@ -891,6 +921,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
           inputType: 'url',
           sourceUrl: ep.audioUrl,
           showName: params.showName.trim() || undefined,
+          artworkUrl: feedArtwork,
           customEpisodeTitle: ep.title,
           saveOriginalToDrive: params.saveOriginalToDrive,
         });
@@ -907,6 +938,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
             params.inspectedFeed?.showName ||
             'Podcast RSS Feed',
           feedDescription: params.inspectedFeed?.feedDescription,
+          artworkUrl: feedArtwork,
           episodeCount: params.inspectedFeed?.episodes.length,
           processedEpisodeIds: params.episodes.map((e) => e.id),
         });
@@ -1132,6 +1164,7 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
         originalFileName: job.originalFileName,
         episodeTitle: job.episodeTitle,
         showName: job.showName,
+        artworkUrl: job.artworkUrl,
         saveOriginalToDrive: Boolean(job.saveOriginalToDrive),
         delayMinutes,
       });
@@ -1150,6 +1183,63 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
       );
     } finally {
       setRerunningJobId(null);
+    }
+  };
+
+  const handleRecutFromSavedLog = async (job: PodcastPipelineJob) => {
+    const tok = await ensureDriveToken();
+    if (!tok) return;
+    setRecuttingJobId(job.jobId);
+    setErrorBanner(null);
+    setFeedbackBanner(null);
+    try {
+      const firebaseIdToken = await getFirebaseIdToken();
+      const res = await fetch('/api/pipeline/recut-from-saved-log', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tok}`,
+        },
+        body: JSON.stringify({
+          jobId: job.jobId,
+          inputType: job.inputType,
+          sourceUrl: job.sourceUrl,
+          driveFileId: job.driveFileId,
+          showName: job.showName,
+          artworkUrl: job.artworkUrl,
+          episodeTitle: job.episodeTitle,
+          originalFileName: job.originalFileName,
+          saveOriginalToDrive: Boolean(job.saveOriginalToDrive),
+          outputFolderName: outputFolderName.trim() || 'PodCut Studio Library',
+          targetFolderId: 'root',
+          removedAdTimestamps: job.removedAdTimestamps || [],
+          stage1MatchedCount: job.stage1MatchedCount || 0,
+          learnedSignaturesCount: job.learnedSignaturesCount || 0,
+          candidateClipsCount: job.candidateClipsCount || 0,
+          candidateDurationSec: job.candidateDurationSec || 0,
+          firebaseIdToken: firebaseIdToken || undefined,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(
+          data.error || 'Could not restore clean MP3 from saved cuts.'
+        );
+      }
+      setFeedbackBanner(
+        `Restoring clean MP3 for "${job.episodeTitle}" using its ${
+          job.removedAdTimestamps?.length || 0
+        } saved cut timestamp(s) (0 AI tokens)...`
+      );
+      await fetchServerJobs();
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : 'Failed to restore clean MP3 from saved cuts.'
+      );
+    } finally {
+      setRecuttingJobId(null);
     }
   };
 
@@ -1744,25 +1834,33 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                             )
                           }
                           disabled={isQueuingUrls || isInspectingRss}
-                          className="flex-1 min-w-0 text-left space-y-0.5"
+                          className="flex-1 min-w-0 flex items-center gap-2.5 text-left"
                         >
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-xs font-bold text-purple-50 truncate">
-                              {feed.showName}
-                            </span>
-                            {feed.episodeCount > 0 && (
-                              <span className="text-[10px] font-mono text-purple-200/75 tabular-nums">
-                                {feed.episodeCount} eps
+                          <ShowArtworkThumb
+                            showName={feed.showName}
+                            explicitUrl={feed.artworkUrl}
+                            size="sm"
+                            fallbackKind="rss"
+                          />
+                          <div className="flex-1 min-w-0 space-y-0.5">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="text-xs font-bold text-purple-50 truncate">
+                                {feed.showName}
                               </span>
-                            )}
-                            {cleanedCount > 0 && (
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-mono font-semibold text-emerald-300 tabular-nums">
-                                {cleanedCount} queued
-                              </span>
-                            )}
-                          </div>
-                          <div className="text-[11px] font-mono text-purple-200/60 truncate">
-                            {feed.feedUrl}
+                              {feed.episodeCount > 0 && (
+                                <span className="text-[10px] font-mono text-purple-200/75 tabular-nums">
+                                  {feed.episodeCount} eps
+                                </span>
+                              )}
+                              {cleanedCount > 0 && (
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-[10px] font-mono font-semibold text-emerald-300 tabular-nums">
+                                  {cleanedCount} queued
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] font-mono text-purple-200/60 truncate">
+                              {feed.feedUrl}
+                            </div>
                           </div>
                         </button>
 
@@ -2340,35 +2438,42 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                   }`}
                 >
                   <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                    <div className="space-y-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`px-2.5 py-0.5 rounded border font-mono text-[11px] font-semibold inline-flex items-center gap-1.5 ${statusBadge.cls}`}
-                        >
-                          {isRunning && (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          )}
-                          {isScheduledRetry && <Clock className="w-3 h-3" />}
-                          <span>{statusBadge.text}</span>
-                        </span>
-                        {job.showName && (
-                          <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-[11px] text-amber-300">
-                            {job.showName}
+                    <div className="flex items-start gap-3 min-w-0">
+                      <ShowArtworkThumb
+                        showName={job.showName}
+                        explicitUrl={job.artworkUrl}
+                        size="md"
+                      />
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`px-2.5 py-0.5 rounded border font-mono text-[11px] font-semibold inline-flex items-center gap-1.5 ${statusBadge.cls}`}
+                          >
+                            {isRunning && (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            )}
+                            {isScheduledRetry && <Clock className="w-3 h-3" />}
+                            <span>{statusBadge.text}</span>
                           </span>
-                        )}
+                          {job.showName && (
+                            <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-[11px] text-amber-300">
+                              {job.showName}
+                            </span>
+                          )}
+                        </div>
+                        <h4 className="font-display text-base font-bold text-purple-50 break-words">
+                          {job.episodeTitle}
+                        </h4>
+                        {(!isRunning &&
+                          !isAwaitingReview &&
+                          !isRecovery &&
+                          !isScheduledRetry) ||
+                        isStalledOrphan ? (
+                          <p className="text-xs text-purple-200/80 break-words">
+                            {job.stage}
+                          </p>
+                        ) : null}
                       </div>
-                      <h4 className="font-display text-base font-bold text-purple-50 break-words">
-                        {job.episodeTitle}
-                      </h4>
-                      {(!isRunning &&
-                        !isAwaitingReview &&
-                        !isRecovery &&
-                        !isScheduledRetry) ||
-                      isStalledOrphan ? (
-                        <p className="text-xs text-purple-200/80 break-words">
-                          {job.stage}
-                        </p>
-                      ) : null}
                     </div>
 
                     {/* Prominent Stage 3 Review Action */}
@@ -2715,6 +2820,26 @@ export const DriveBatchPanel: React.FC<DriveBatchPanelProps> = ({
                             <span>Retry in {mins}m</span>
                           </button>
                         ))}
+                      {isCompleted &&
+                        Array.isArray(job.removedAdTimestamps) &&
+                        job.removedAdTimestamps.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => handleRecutFromSavedLog(job)}
+                            disabled={
+                              recuttingJobId === job.jobId || isRerunning
+                            }
+                            title="Re-cuts the audio and uploads the full episode filename to Google Drive using your already-confirmed cut timestamps with 0 AI tokens"
+                            className="min-h-[44px] px-3.5 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-100 text-xs font-semibold inline-flex items-center gap-1.5"
+                          >
+                            {recuttingJobId === job.jobId ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
+                            ) : (
+                              <Scissors className="w-3.5 h-3.5 text-amber-300" />
+                            )}
+                            <span>Restore Clean MP3 (0 AI Tokens)</span>
+                          </button>
+                        )}
                       <button
                         type="button"
                         onClick={() => handleRerunJob(job, 0)}

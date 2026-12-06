@@ -699,7 +699,7 @@ export async function runPodcastMetadataWaterfallSteps1To3(params: {
     : (params.initialEpisodeTitle || '').trim();
 
   const cdBase = params.contentDispositionFilename
-    ? params.contentDispositionFilename.replace(/\.[^/.]+$/, '').trim()
+    ? params.contentDispositionFilename.replace(/\.(mp3|wav|m4a|ogg|aac|flac|webm|mp4|opus|wma|aiff|txt)$/i, '').trim()
     : '';
   if (
     !hasUserEp &&
@@ -781,7 +781,7 @@ export async function runPodcastMetadataWaterfallSteps1To3(params: {
         ? params.initialEpisodeTitle?.trim() || ''
         : '') ||
       (params.initialFileName
-        ? params.initialFileName.replace(/\.[^/.]+$/, '').trim()
+        ? params.initialFileName.replace(/\.(mp3|wav|m4a|ogg|aac|flac|webm|mp4|opus|wma|aiff|txt)$/i, '').trim()
         : '') ||
       'Podcast Episode';
   }
@@ -1385,6 +1385,7 @@ export async function resolveAndFetchPodcastAudioFromUrl(
   fileName: string;
   showName: string;
   episodeTitle: string;
+  artworkUrl?: string;
   mimeType: string;
   resolvedAudioUrl: string;
   contentDispositionFilename?: string;
@@ -1445,7 +1446,7 @@ export async function resolveAndFetchPodcastAudioFromUrl(
         audioBuffer: buf,
         fileName: rawName,
         showName: '',
-        episodeTitle: rawName.replace(/\.[^/.]+$/, ''),
+        episodeTitle: rawName.replace(/\.(mp3|wav|m4a|ogg|aac|flac|webm|mp4|opus|wma|aiff|txt)$/i, ''),
         mimeType: meta.mimeType || 'audio/mpeg',
         resolvedAudioUrl: rawUrl,
         contentDispositionFilename: meta.name || undefined,
@@ -1468,7 +1469,7 @@ export async function resolveAndFetchPodcastAudioFromUrl(
         audioBuffer: buf,
         fileName: rawName,
         showName: '',
-        episodeTitle: rawName.replace(/\.[^/.]+$/, ''),
+        episodeTitle: rawName.replace(/\.(mp3|wav|m4a|ogg|aac|flac|webm|mp4|opus|wma|aiff|txt)$/i, ''),
         mimeType: pubMime.startsWith('audio/') ? pubMime.split(';')[0] : 'audio/mpeg',
         resolvedAudioUrl: publicRes.url || publicDlUrl,
         contentDispositionFilename: cdFilename,
@@ -1524,9 +1525,11 @@ export async function resolveAndFetchPodcastAudioFromUrl(
     rssFeedUrl?: string;
     showName?: string;
     episodeTitle?: string;
+    artworkUrl?: string;
   } => {
     let showName: string | undefined;
     let episodeTitle: string | undefined;
+    let artworkUrl: string | undefined;
 
     const itemBlocks = text.match(/<item[\s>][\s\S]*?<\/item>/gi) || [];
     let chosenItem = itemBlocks[0];
@@ -1540,6 +1543,20 @@ export async function resolveAndFetchPodcastAudioFromUrl(
         const cleanShow = stripTags(channelTitleMatch[1]).slice(0, 120);
         if (cleanShow) showName = cleanShow;
       }
+      const rssItunesArt =
+        channelBeforeItem.match(
+          /<itunes:image\b[^>]*\b(?:href|url)\s*=\s*["']([^"']+)["']/i
+        )?.[1] ||
+        channelBeforeItem.match(
+          /<image\b[^>]*>[\s\S]*?<url[^>]*>([\s\S]*?)<\/url>[\s\S]*?<\/image>/i
+        )?.[1] ||
+        channelBeforeItem.match(
+          /<media:thumbnail\b[^>]*\burl\s*=\s*["']([^"']+)["']/i
+        )?.[1];
+      artworkUrl = safeResolveUrl(
+        rssItunesArt ? stripTags(rssItunesArt) : undefined,
+        baseUrl
+      );
 
       if (preferredTitleOrSlug) {
         const needle = preferredTitleOrSlug
@@ -1578,7 +1595,12 @@ export async function resolveAndFetchPodcastAudioFromUrl(
         chosenItem.match(/<media:content[^>]+url=["']([^"']+)["']/i)?.[1];
       const resolvedEnclosure = safeResolveUrl(itemEnclosure, baseUrl);
       if (resolvedEnclosure) {
-        return { candidateUrl: resolvedEnclosure, showName, episodeTitle };
+        return {
+          candidateUrl: resolvedEnclosure,
+          showName,
+          episodeTitle,
+          ...(artworkUrl ? { artworkUrl } : {}),
+        };
       }
     }
 
@@ -1609,6 +1631,16 @@ export async function resolveAndFetchPodcastAudioFromUrl(
       if (!isUnresolvedOrGenericShowName(candidateSite)) {
         showName = candidateSite;
       }
+    }
+    if (!artworkUrl) {
+      const ogImageMatch =
+        text.match(
+          /<meta[^>]+property=["']og:image(?::secure_url)?["'][^>]+content=["']([^"']+)["']/i
+        ) ||
+        text.match(
+          /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image(?::secure_url)?["']/i
+        );
+      artworkUrl = safeResolveUrl(ogImageMatch?.[1], baseUrl);
     }
 
     const unescapedText = text
@@ -1681,6 +1713,7 @@ export async function resolveAndFetchPodcastAudioFromUrl(
       rssFeedUrl: safeResolveUrl(rssAltMatch?.[1], baseUrl),
       showName,
       episodeTitle,
+      ...(artworkUrl ? { artworkUrl } : {}),
     };
   };
 
@@ -1703,6 +1736,8 @@ export async function resolveAndFetchPodcastAudioFromUrl(
               trackName?: string;
               feedUrl?: string;
               episodeUrl?: string;
+              artworkUrl600?: string;
+              artworkUrl100?: string;
             }>;
           };
           const results = lookupJson.results || [];
@@ -1737,6 +1772,14 @@ export async function resolveAndFetchPodcastAudioFromUrl(
           let directAppleEpUrl = matchedEp?.episodeUrl;
           let appleShowName = showEntry?.collectionName || matchedEp?.collectionName;
           let appleEpTitle = matchedEp?.trackName;
+          let appleArtworkUrl = safeResolveUrl(
+            showEntry?.artworkUrl600 ||
+              showEntry?.artworkUrl100?.replace(
+                /\/(\d{2,4})x\1bb(\.[a-z0-9]+)$/i,
+                '/600x600bb$2'
+              ),
+            parsedUrl
+          );
 
           if (!directAppleEpUrl && showEntry?.feedUrl) {
             try {
@@ -1761,6 +1804,7 @@ export async function resolveAndFetchPodcastAudioFromUrl(
                   directAppleEpUrl = feedExtracted.candidateUrl;
                   appleShowName = appleShowName || feedExtracted.showName;
                   appleEpTitle = appleEpTitle || feedExtracted.episodeTitle;
+                  appleArtworkUrl = appleArtworkUrl || feedExtracted.artworkUrl;
                 }
               }
             } catch {
@@ -1801,13 +1845,14 @@ export async function resolveAndFetchPodcastAudioFromUrl(
                   .replace(/[<>:"/\\|?*\x00-\x1f]/g, '')
                   .trim()
                   .slice(0, 140) ||
-                urlPathName.replace(/\.[^/.]+$/, '') ||
+                urlPathName.replace(/\.(mp3|wav|m4a|ogg|aac|flac|webm|mp4|opus|wma|aiff|txt)$/i, '') ||
                 'Podcast_Episode';
               return {
                 audioBuffer: audioBuf,
                 fileName: cdFilename || `${epTitle.replace(/\s+/g, '_')}${ext}`,
                 showName: (appleShowName || '').slice(0, 120),
                 episodeTitle: epTitle,
+                ...(appleArtworkUrl ? { artworkUrl: appleArtworkUrl } : {}),
                 mimeType: audioMime.startsWith('audio/') ? audioMime : 'audio/mpeg',
                 resolvedAudioUrl: finalEpUrl,
                 contentDispositionFilename: cdFilename,
@@ -1906,6 +1951,7 @@ export async function resolveAndFetchPodcastAudioFromUrl(
               candidateUrl: feedExtracted.candidateUrl,
               showName: feedExtracted.showName || extracted.showName,
               episodeTitle: extracted.episodeTitle || feedExtracted.episodeTitle,
+              artworkUrl: feedExtracted.artworkUrl || extracted.artworkUrl,
             };
           }
         }
@@ -1958,7 +2004,7 @@ export async function resolveAndFetchPodcastAudioFromUrl(
       'podcast_episode.mp3';
     const ext = urlPathName.match(/\.(mp3|m4a|wav|ogg|aac)$/i)?.[0] || '.mp3';
     const epTitle =
-      discoveredTitle || urlPathName.replace(/\.[^/.]+$/, '') || 'Podcast_Episode';
+      discoveredTitle || urlPathName.replace(/\.(mp3|wav|m4a|ogg|aac|flac|webm|mp4|opus|wma|aiff|txt)$/i, '') || 'Podcast_Episode';
     const finalName = cdFilename || `${epTitle.replace(/\s+/g, '_')}${ext}`;
 
     return {
@@ -1966,6 +2012,7 @@ export async function resolveAndFetchPodcastAudioFromUrl(
       fileName: finalName,
       showName: discoveredShowName,
       episodeTitle: epTitle,
+      ...(extracted.artworkUrl ? { artworkUrl: extracted.artworkUrl } : {}),
       mimeType: audioMime.startsWith('audio/') ? audioMime : 'audio/mpeg',
       resolvedAudioUrl: finalResolvedAudioUrl,
       contentDispositionFilename: cdFilename,
@@ -1998,7 +2045,7 @@ export async function resolveAndFetchPodcastAudioFromUrl(
     audioBuffer: audioBuf,
     fileName,
     showName: '',
-    episodeTitle: fileName.replace(/\.[^/.]+$/, ''),
+    episodeTitle: fileName.replace(/\.(mp3|wav|m4a|ogg|aac|flac|webm|mp4|opus|wma|aiff|txt)$/i, ''),
     mimeType: cleanMime.startsWith('audio/') ? cleanMime : 'audio/mpeg',
     resolvedAudioUrl: finalInitialUrl.toString(),
     contentDispositionFilename: cdFilename,
@@ -2025,6 +2072,7 @@ export interface InspectedRssFeedResult {
   feedUrl: string;
   showName: string;
   feedDescription?: string;
+  artworkUrl?: string;
   totalItemCount: number;
   episodes: RssFeedEpisodeCandidate[];
 }
@@ -2124,6 +2172,7 @@ export async function inspectPodcastRssFeed(
 
   let targetFeedUrl = assertSafePublicHttpUrl(rawUrl.trim());
   let appleShowNameFallback = '';
+  let appleArtworkFallback: string | undefined;
 
   // Support Apple Podcasts show links by resolving their canonical RSS feedUrl
   if (targetFeedUrl.hostname.toLowerCase() === 'podcasts.apple.com') {
@@ -2139,6 +2188,8 @@ export async function inspectPodcastRssFeed(
             kind?: string;
             collectionName?: string;
             feedUrl?: string;
+            artworkUrl600?: string;
+            artworkUrl100?: string;
           }>;
         };
         const showEntry = (lookupJson.results || []).find((r) => r.feedUrl);
@@ -2147,6 +2198,13 @@ export async function inspectPodcastRssFeed(
           if (showEntry.collectionName) {
             appleShowNameFallback = showEntry.collectionName.trim();
           }
+          const rawAppleArt =
+            showEntry.artworkUrl600 ||
+            showEntry.artworkUrl100?.replace(
+              /\/(\d{2,4})x\1bb(\.[a-z0-9]+)$/i,
+              '/600x600bb$2'
+            );
+          appleArtworkFallback = safeResolveFeedLink(rawAppleArt, targetFeedUrl);
         }
       }
     }
@@ -2237,6 +2295,22 @@ export async function inspectPodcastRssFeed(
   const feedDescription = channelDescMatch?.[1]
     ? decodeFeedEntities(channelDescMatch[1]).slice(0, 260)
     : undefined;
+
+  const itunesImageTag = channelHeader.match(/<itunes:image\b[^>]*>/i)?.[0];
+  const mediaThumbTag = channelHeader.match(/<media:thumbnail\b[^>]*>/i)?.[0];
+  const channelImageUrlMatch = channelHeader.match(
+    /<image\b[^>]*>[\s\S]*?<url[^>]*>([\s\S]*?)<\/url>[\s\S]*?<\/image>/i
+  );
+  const rawFeedArtwork =
+    (itunesImageTag
+      ? extractAttr(itunesImageTag, 'href') || extractAttr(itunesImageTag, 'url')
+      : undefined) ||
+    (channelImageUrlMatch?.[1]
+      ? decodeFeedEntities(channelImageUrlMatch[1])
+      : undefined) ||
+    (mediaThumbTag ? extractAttr(mediaThumbTag, 'url') : undefined);
+  const artworkUrl =
+    safeResolveFeedLink(rawFeedArtwork, finalFeedUrl) || appleArtworkFallback;
 
   const seenAudioUrls = new Set<string>();
   const episodes: RssFeedEpisodeCandidate[] = [];
@@ -2367,6 +2441,7 @@ export async function inspectPodcastRssFeed(
     feedUrl: finalFeedUrl.toString(),
     showName,
     ...(feedDescription ? { feedDescription } : {}),
+    ...(artworkUrl ? { artworkUrl } : {}),
     totalItemCount: blocks.length,
     episodes,
   };

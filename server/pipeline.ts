@@ -3,6 +3,11 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {
+  embedCoverArtAndTagsIntoMp3,
+  lookupShowArtworkUrlFromItunes,
+  resolveCohesiveShowArtwork,
+} from './artwork.ts';
+import {
   ensureNestedDriveWorkspaceHierarchy,
   getOrCreateDriveOutputFolder,
   sanitizeDriveEntryName,
@@ -11,8 +16,15 @@ import {
   upsertBufferToGoogleDrive,
 } from './drive.ts';
 import {
+  BUILT_IN_BOOKEND_CUES,
+  resolveBuiltInCueWavPath,
+} from './builtInCues/builtInBookendCues.ts';
+import {
   extractServerPcmAcousticFingerprint,
+  formatBookendRolePrefix,
+  getSignatureBookendRole,
   scanEpisodeAgainstSavedSignatures,
+  stripBookendRolePrefix,
 } from './fingerprint.ts';
 import {
   deleteAdSignatureRest,
@@ -318,7 +330,9 @@ async function incorporateApprovedAdSignature(
   let effectiveLabel = ad.label;
   let supersededSignatures: ServerAdSignature[] = [];
 
-  if (candidateWavPath && (hasGeminiApiKey() || hasGroqApiKey())) {
+  const isBookendCue = getSignatureBookendRole(ad.label) !== null;
+
+  if (!isBookendCue && candidateWavPath && (hasGeminiApiKey() || hasGroqApiKey())) {
     try {
       const existingSigs = await fetchUserAdSignaturesRest(
         job.ownerId,
@@ -1043,7 +1057,7 @@ async function finalizeStage4AndUploadToDrive(
     'General Podcasts'
   );
   let rawEpTitle = (job.episodeTitle || 'Podcast Episode').replace(
-    /\.[^/.]+$/,
+    /\.(mp3|wav|m4a|ogg|aac|flac|webm|mp4|opus|wma|aiff|txt)$/i,
     ''
   );
   if (
@@ -1059,6 +1073,45 @@ async function finalizeStage4AndUploadToDrive(
   const cleanFileName = `${labeledBase}_clean.mp3`;
   const originalBackupName = `${labeledBase}_original.mp3`;
   const transcriptFileName = `${labeledBase}_Transcript.txt`;
+
+  let finalArtworkUrl = ctx.artworkUrl || job.artworkUrl;
+  let finalCoverJpgPath = ctx.coverJpgPath;
+  if (!finalCoverJpgPath || !finalArtworkUrl) {
+    try {
+      const artRes = await resolveCohesiveShowArtwork({
+        showName: driveHierarchy.showName,
+        artworkUrlHint: finalArtworkUrl,
+        accessToken,
+        showFolderId: driveHierarchy.showFolderId,
+        sourceAudioPath: ctx.sourceAudioPath || tmpInputPath,
+        safePrefix,
+        tmpFilesToClean,
+      });
+      if (artRes.artworkUrl) finalArtworkUrl = artRes.artworkUrl;
+      if (artRes.coverJpgPath) finalCoverJpgPath = artRes.coverJpgPath;
+      ctx.artworkUrl = finalArtworkUrl;
+      ctx.coverJpgPath = finalCoverJpgPath;
+      if (finalArtworkUrl) {
+        job.artworkUrl = finalArtworkUrl;
+      }
+    } catch (artErr) {
+      console.warn('Stage 4 show artwork fallback warning:', artErr);
+    }
+  }
+
+  if (fs.existsSync(tmpCleanOutPath)) {
+    const taggedCleanBuffer = await embedCoverArtAndTagsIntoMp3({
+      mp3Path: tmpCleanOutPath,
+      coverJpgPath: finalCoverJpgPath,
+      showName: cleanShowPrefix,
+      episodeTitle: cleanEpisodeTitle,
+      safePrefix,
+      tmpFilesToClean,
+    });
+    if (taggedCleanBuffer && taggedCleanBuffer.length > 1024) {
+      cleanBuffer = taggedCleanBuffer;
+    }
+  }
 
   await updateProgress(
     {
@@ -1217,6 +1270,7 @@ async function finalizeStage4AndUploadToDrive(
       : {}),
     showDriveFolderLink: driveHierarchy.showFolderLink,
     adSignaturesDriveFolderLink: driveHierarchy.adSignaturesShowFolderLink,
+    ...(finalArtworkUrl ? { artworkUrl: finalArtworkUrl } : {}),
     originalDurationSec: totalDurationSec,
     cleanDurationSec: cleanDuration,
     strippedSeconds,
@@ -1601,7 +1655,7 @@ async function runStage2AiSweepAndZoom(
             ch.clipStartSec + adItem.end_offset_sec
           ).toFixed(2)
         );
-        if (masterEnd <= masterStart + 1.0) continue;
+        if (masterEnd - masterStart < 10.0) continue;
 
         debugMappings.push(
           `[Pass1 chunk=${ch.clipStartSec.toFixed(1)}s..${ch.clipEndSec.toFixed(
@@ -1669,20 +1723,31 @@ async function runStage2AiSweepAndZoom(
     return remaining;
   };
 
-  // Deduplicate & merge overlapping Pass 1 hits across chunk seam overlaps before Pass 2 Zoom
+  // Deduplicate overlapping Pass 1 hits across chunk seam overlaps before Pass 2 Zoom
+  // while keeping distinct back-to-back ads separate so Pass 2A never drops the second spot.
   pass1Candidates.sort((a, b) => a.startSec - b.startSec);
   const roughMerged: typeof pass1Candidates = [];
   for (const cand of pass1Candidates) {
     const uncoveredSpans = subtractStage1Spans(cand.startSec, cand.endSec, 2.0);
     for (const sub of uncoveredSpans) {
       const prev = roughMerged[roughMerged.length - 1];
-      if (prev && sub.startSec <= prev.endSec + 2.0) {
+      const overlapsPrev = prev && sub.startSec < prev.endSec - 0.5;
+      const isTinyContinuation =
+        prev &&
+        sub.startSec <= prev.endSec + 1.5 &&
+        Math.max(prev.endSec, sub.endSec) - prev.startSec <= 45.0;
+      if (prev && (overlapsPrev || isTinyContinuation)) {
         prev.endSec = Math.max(prev.endSec, sub.endSec);
         if (cand.confidence > prev.confidence) {
           prev.confidence = cand.confidence;
-          prev.reason = cand.reason;
         }
-      } else {
+        if (
+          cand.reason &&
+          !prev.reason.toLowerCase().includes(cand.reason.toLowerCase())
+        ) {
+          prev.reason = `${prev.reason} | ${cand.reason}`.slice(0, 400);
+        }
+      } else if (sub.endSec - sub.startSec >= 10.0) {
         roughMerged.push({
           ...cand,
           startSec: Number(sub.startSec.toFixed(2)),
@@ -1788,9 +1853,30 @@ async function runStage2AiSweepAndZoom(
 
   for (let idx = 0; idx < roughMerged.length; idx++) {
     const rough = roughMerged[idx];
-    const ZOOM_PAD_SEC = 10.0;
+    const ZOOM_PAD_SEC = 20.0;
     let rawZoomStart = Math.max(0, rough.startSec - ZOOM_PAD_SEC);
     let rawZoomEnd = Math.min(ctx.totalDurationSec, rough.endSec + ZOOM_PAD_SEC);
+
+    // Clamp Pass 2A zoom padding against adjacent roughMerged breaks so back-to-back breaks
+    // do not reach deep into the neighboring ad break.
+    if (idx > 0) {
+      const prevRough = roughMerged[idx - 1];
+      if (prevRough.endSec <= rough.startSec + 1.0 && prevRough.endSec > rawZoomStart) {
+        rawZoomStart = Math.max(
+          rawZoomStart,
+          Math.min(rough.startSec, prevRough.endSec - 2.0)
+        );
+      }
+    }
+    if (idx < roughMerged.length - 1) {
+      const nextRough = roughMerged[idx + 1];
+      if (nextRough.startSec >= rough.endSec - 1.0 && nextRough.startSec < rawZoomEnd) {
+        rawZoomEnd = Math.min(
+          rawZoomEnd,
+          Math.max(rough.endSec, nextRough.startSec + 2.0)
+        );
+      }
+    }
 
     // Prevent Pass 2A zoom padding from reaching deep inside an adjacent Stage 1 signature hit
     // and re-detecting the already-matched signature as a duplicate "new" spot.
@@ -1883,15 +1969,38 @@ async function runStage2AiSweepAndZoom(
 
     for (let sIdx = 0; sIdx < zoomedAds.length; sIdx++) {
       const z = zoomedAds[sIdx];
-      const pass2Start = Math.max(0, zoomStartSec + z.start_offset_sec);
+      let pass2Start = Math.max(0, zoomStartSec + z.start_offset_sec);
       const pass2End = Math.min(
         ctx.totalDurationSec,
         zoomStartSec + z.end_offset_sec
       );
-      if (pass2End <= pass2Start + 0.8) continue;
+      if (pass2End - pass2Start < 10.0) continue;
+
+      // Opening Pre-Roll Guard:
+      // If Pass 1 flagged an opening pre-roll ad starting right at 0:00 (rough.startSec <= 1.5, confidence >= 0.85)
+      // and Pass 2A confirmed an ad in the opening window, do not let Pass 2A trim off the first 15-25s of a host-read
+      // ad setup before the sponsor brand name is first spoken.
+      if (
+        sIdx === 0 &&
+        rough.startSec <= 1.5 &&
+        rough.confidence >= 0.85 &&
+        zoomStartSec <= 0.5 &&
+        pass2Start > 0.35 &&
+        pass2Start <= Math.min(30.0, (rough.endSec - rough.startSec) * 0.65)
+      ) {
+        pass2Start = 0;
+      }
 
       const prevSpot = sIdx > 0 ? zoomedAds[sIdx - 1] : null;
       const nextSpot = sIdx < zoomedAds.length - 1 ? zoomedAds[sIdx + 1] : null;
+      const prevConfirmedSpot =
+        !prevSpot && rawZoomedAds.length > 0
+          ? rawZoomedAds[rawZoomedAds.length - 1]
+          : null;
+      const adjacentPrevConfirmed =
+        prevConfirmedSpot && prevConfirmedSpot.endSec <= pass2Start + 6.0
+          ? prevConfirmedSpot
+          : null;
 
       // Also check if an already-matched Stage 1 signature sits immediately before or after this spot
       // so Pass 2B edge refinement treats it as a back-to-back seam and never expands into the Stage 1 ad.
@@ -1912,6 +2021,7 @@ async function runStage2AiSweepAndZoom(
 
       const prevSpotLabel =
         prevSpot?.sponsor_or_spot_label ||
+        adjacentPrevConfirmed?.label ||
         (adjacentPrevStage1
           ? adjacentPrevStage1.label
               .replace(/\s*\[Stage 1 Auto-Match\]$/i, '')
@@ -1926,6 +2036,8 @@ async function runStage2AiSweepAndZoom(
           : undefined);
       const minAllowedStart = prevSpot
         ? Math.max(0, zoomStartSec + prevSpot.start_offset_sec + 0.5)
+        : adjacentPrevConfirmed
+        ? Math.max(0, adjacentPrevConfirmed.endSec - 0.25)
         : adjacentPrevStage1
         ? Math.max(0, adjacentPrevStage1.endTime - 0.35)
         : 0;
@@ -1938,8 +2050,8 @@ async function runStage2AiSweepAndZoom(
         ? Math.min(ctx.totalDurationSec, adjacentNextStage1.startTime + 0.35)
         : ctx.totalDurationSec;
 
-      let refinedStart = pass2Start;
-      let refinedEnd = pass2End;
+      let refinedStart = Math.max(minAllowedStart, pass2Start);
+      let refinedEnd = Math.min(maxAllowedEnd, pass2End);
       let startUtteranceLocked = false;
       let endUtteranceLocked = false;
       let beforeAdWords = z.before_ad_words;
@@ -1959,8 +2071,16 @@ async function runStage2AiSweepAndZoom(
         startEdgeNote = 'Starts at episode opening (0:00)';
       } else {
         const EDGE_HALF_SEC = 10.0;
-        let centerStart = pass2Start;
-        for (let expandPass = 0; expandPass < 3; expandPass++) {
+        // If Pass 1 had high confidence (>= 0.88) and Pass 2A shrank the opening boundary inward by > 6s,
+        // start Pass 2B centered closer to Pass 1's opening boundary so host-read lead-ins aren't skipped.
+        let centerStart =
+          sIdx === 0 &&
+          rough.confidence >= 0.88 &&
+          pass2Start > rough.startSec + 6.0 &&
+          rough.startSec >= minAllowedStart
+            ? Math.max(minAllowedStart, (rough.startSec + pass2Start) / 2)
+            : pass2Start;
+        for (let expandPass = 0; expandPass < 4; expandPass++) {
           const edgeWinStart = Number(
             Math.max(minAllowedStart, centerStart - EDGE_HALF_SEC).toFixed(2)
           );
@@ -2037,9 +2157,9 @@ async function runStage2AiSweepAndZoom(
             if (
               startRef.needsExpansion &&
               edgeWinStart > minAllowedStart + 0.5 &&
-              expandPass < 2
+              expandPass < 3
             ) {
-              // Ad was already playing at the very start of the window -> expand 12s earlier!
+              // Ad was already playing at the very start of the window -> expand 14s earlier!
               centerStart = Math.max(minAllowedStart, edgeWinStart - 4.0);
               continue;
             }
@@ -2075,8 +2195,14 @@ async function runStage2AiSweepAndZoom(
         endEdgeNote = 'Runs cleanly to episode end';
       } else {
         const EDGE_HALF_SEC = 10.0;
-        let centerEnd = pass2End;
-        for (let expandPass = 0; expandPass < 3; expandPass++) {
+        let centerEnd =
+          sIdx === zoomedAds.length - 1 &&
+          rough.confidence >= 0.88 &&
+          pass2End < rough.endSec - 6.0 &&
+          rough.endSec <= maxAllowedEnd
+            ? Math.min(maxAllowedEnd, (pass2End + rough.endSec) / 2)
+            : pass2End;
+        for (let expandPass = 0; expandPass < 4; expandPass++) {
           const edgeWinStart = Number(
             Math.max(
               Math.max(0, refinedStart + 0.3),
@@ -2153,9 +2279,9 @@ async function runStage2AiSweepAndZoom(
             if (
               endRef.needsExpansion &&
               edgeWinEnd < maxAllowedEnd - 0.5 &&
-              expandPass < 2
+              expandPass < 3
             ) {
-              // Ad was still playing at the very end of the window -> expand 12s later!
+              // Ad was still playing at the very end of the window -> expand 14s later!
               centerEnd = Math.min(maxAllowedEnd, edgeWinEnd + 4.0);
               continue;
             }
@@ -2213,7 +2339,7 @@ async function runStage2AiSweepAndZoom(
         (finalEnd > finalStart + 0.6 ? finalEnd : refinedEnd).toFixed(2)
       );
 
-      if (masterEndSec <= masterStartSec + 0.6) continue;
+      if (masterEndSec - masterStartSec < 10.0) continue;
 
       debugMappings.push(
         `[Pass2A/2B zoom=${zoomStartSec.toFixed(1)}s..${zoomEndSec.toFixed(
@@ -2329,7 +2455,7 @@ async function runStage2AiSweepAndZoom(
         if (prev && adjusted.startSec < prev.endSec) {
           adjusted.startSec = prev.endSec;
         }
-        if (adjusted.endSec > adjusted.startSec + 0.8) {
+        if (adjusted.endSec - adjusted.startSec >= 10.0) {
           dedupedAiAds.push(adjusted);
         }
       }
@@ -2757,6 +2883,10 @@ async function runFourStagePipelineWorker(params: {
     let tmpInputPath = `${safePrefix}_source.mp3`;
     let showNameNeedsIntroFallback = false;
 
+    let resolvedArtworkHint = job.artworkUrl;
+    let sourceAudioPath = '';
+    let resolvedCoverJpgPath: string | undefined;
+
     if (job.inputType === 'url') {
       await updateProgress(
         {
@@ -2779,10 +2909,14 @@ async function runFourStagePipelineWorker(params: {
       );
       audioBuffer = resolved.audioBuffer;
       mimeType = resolved.mimeType;
+      if (!resolvedArtworkHint && resolved.artworkUrl) {
+        resolvedArtworkHint = resolved.artworkUrl;
+      }
 
       const extMatch = resolved.fileName.match(/\.(mp3|m4a|wav|ogg|aac|webm)$/i);
       const sourceExt = extMatch ? extMatch[0].toLowerCase() : '.mp3';
       tmpInputPath = `${safePrefix}_source${sourceExt}`;
+      sourceAudioPath = tmpInputPath;
       tmpFilesToClean.push(tmpInputPath);
       await fs.promises.writeFile(tmpInputPath, audioBuffer);
 
@@ -2836,6 +2970,7 @@ async function runFourStagePipelineWorker(params: {
           stage: 'Downloaded audio & resolved podcast metadata',
           showName: resolvedEffectiveShow,
           networkName: waterfall.networkName,
+          ...(resolvedArtworkHint ? { artworkUrl: resolvedArtworkHint } : {}),
           episodeTitle: resolvedEffectiveEpisode,
           originalFileName: resolved.fileName,
         },
@@ -2895,6 +3030,7 @@ async function runFourStagePipelineWorker(params: {
       );
       const sourceExt = extMatch ? extMatch[0].toLowerCase() : '.mp3';
       tmpInputPath = `${safePrefix}_source${sourceExt}`;
+      sourceAudioPath = tmpInputPath;
       tmpFilesToClean.push(tmpInputPath);
       await fs.promises.writeFile(tmpInputPath, audioBuffer);
 
@@ -2942,10 +3078,26 @@ async function runFourStagePipelineWorker(params: {
         effectiveShowName
       );
       driveHierarchyCreated = true;
+      try {
+        const artRes = await resolveCohesiveShowArtwork({
+          showName: driveHierarchy.showName,
+          artworkUrlHint: resolvedArtworkHint,
+          accessToken,
+          showFolderId: driveHierarchy.showFolderId,
+          sourceAudioPath,
+          safePrefix,
+          tmpFilesToClean,
+        });
+        if (artRes.artworkUrl) resolvedArtworkHint = artRes.artworkUrl;
+        if (artRes.coverJpgPath) resolvedCoverJpgPath = artRes.coverJpgPath;
+      } catch (artErr) {
+        console.warn('Non-fatal initial show artwork lookup warning:', artErr);
+      }
       await updateProgress({
         showName: driveHierarchy.showName,
         showDriveFolderLink: driveHierarchy.showFolderLink,
         adSignaturesDriveFolderLink: driveHierarchy.adSignaturesShowFolderLink,
+        ...(resolvedArtworkHint ? { artworkUrl: resolvedArtworkHint } : {}),
       });
     }
 
@@ -3073,7 +3225,15 @@ async function runFourStagePipelineWorker(params: {
     const globalSigCount =
       savedSignatures.length - sameShowSigCount - sameNetworkSigCount;
 
-    const tierBreakdownLabel = `${sameShowSigCount} Same-Show · ${sameNetworkSigCount} ${
+    const bookendCueSigCount = savedSignatures.filter(
+      (s) =>
+        (s.matchTier === 'same-show' || s.matchTier === 'same-network') &&
+        getSignatureBookendRole(s.label) !== null
+    ).length;
+
+    const tierBreakdownLabel = `${
+      bookendCueSigCount > 0 ? `${bookendCueSigCount} Bookend Cue(s) First · ` : ''
+    }${sameShowSigCount} Same-Show · ${sameNetworkSigCount} ${
       job.networkName || 'Network'
     } · ${globalSigCount} Global`;
 
@@ -3098,14 +3258,21 @@ async function runFourStagePipelineWorker(params: {
     } else if (savedSignatures.length > 0) {
       await updateProgress(
         {
-          stage: `Stage 1 (Saved Signatures · 0 AI Tokens): Checking ${sameShowSigCount} Same-Show → ${sameNetworkSigCount} ${
+          stage: `Stage 1 (Saved Signatures · 0 AI Tokens): ${
+            bookendCueSigCount > 0
+              ? `Scanning ${bookendCueSigCount} Bookend Audio Cue(s) FIRST → `
+              : 'Checking '
+          }${sameShowSigCount} Same-Show → ${sameNetworkSigCount} ${
             job.networkName ? `${job.networkName} Network` : 'Same-Network'
           } → ${globalSigCount} Global signature(s)`,
         },
         {
           phase: 'stage1',
           percent: 17,
-          subLabel: `Scanning 0 / ${savedSignatures.length} signature(s)`,
+          subLabel:
+            bookendCueSigCount > 0
+              ? `Scanning ${bookendCueSigCount} Bookend Cue(s) in front...`
+              : `Scanning 0 / ${savedSignatures.length} signature(s)`,
           detail: tierBreakdownLabel,
           waitingOn: 'Local Matcher',
           subCurrent: 0,
@@ -3140,6 +3307,64 @@ async function runFourStagePipelineWorker(params: {
 
       for (const m of stage1Matches) {
         stage1MatchedCount++;
+
+        if (m.isBookendBracket) {
+          const cleanEntryName =
+            stripBookendRolePrefix(m.signature.label) || 'Entry Cue';
+          const cleanExitName = m.secondarySignature
+            ? stripBookendRolePrefix(m.secondarySignature.label) || 'Exit Cue'
+            : cleanEntryName;
+          const entryTimeStr = m.entryCueRange
+            ? `${formatSec(m.entryCueRange.startTime)}–${formatSec(
+                m.entryCueRange.endTime
+              )}`
+            : formatSec(m.startTime);
+          const exitTimeStr = m.exitCueRange
+            ? `${formatSec(m.exitCueRange.startTime)}–${formatSec(
+                m.exitCueRange.endTime
+              )}`
+            : formatSec(m.endTime);
+
+          verifiedAdSegments.push({
+            category: m.signature.category || 'mid-roll-ad',
+            label: `Mid-Roll Break (Bookend Cues: ${cleanEntryName} → ${cleanExitName}) [Stage 1 Auto-Match]`,
+            startTime: Number(m.startTime.toFixed(2)),
+            endTime: Number(m.endTime.toFixed(2)),
+            signatureId: m.signature.signatureId,
+            confidence: m.confidence,
+            reason: `Stage 1 Bookend Audio Cue Bracket (Entry tone ${entryTimeStr} → Exit tone ${exitTimeStr} · ${Math.round(
+              m.confidence * 100
+            )}% tone match · Entire break cut with 0 AI tokens)`,
+          });
+
+          const entryForIncrement =
+            m.signature.matchTier === 'same-show' &&
+            job.networkName &&
+            !m.signature.networkName
+              ? { ...m.signature, networkName: job.networkName }
+              : m.signature;
+          await incrementAdSignatureHitCountRest(
+            job.ownerId,
+            firebaseIdToken,
+            entryForIncrement
+          );
+
+          if (m.secondarySignature) {
+            const exitForIncrement =
+              m.secondarySignature.matchTier === 'same-show' &&
+              job.networkName &&
+              !m.secondarySignature.networkName
+                ? { ...m.secondarySignature, networkName: job.networkName }
+                : m.secondarySignature;
+            await incrementAdSignatureHitCountRest(
+              job.ownerId,
+              firebaseIdToken,
+              exitForIncrement
+            );
+          }
+          continue;
+        }
+
         const tierDesc =
           m.signature.matchTier === 'same-show'
             ? 'Same Show'
@@ -3229,6 +3454,9 @@ async function runFourStagePipelineWorker(params: {
       driveHierarchyCreated,
       showNameNeedsIntroFallback,
       networkName: job.networkName,
+      ...(resolvedArtworkHint ? { artworkUrl: resolvedArtworkHint } : {}),
+      ...(resolvedCoverJpgPath ? { coverJpgPath: resolvedCoverJpgPath } : {}),
+      ...(sourceAudioPath ? { sourceAudioPath } : {}),
       verifiedAdSegments,
       candidateClipsCount: 0,
       candidateDurationSec: 0,
@@ -3507,6 +3735,7 @@ export function registerPipelineRoutes(app: Express): void {
         sourceUrl = '',
         driveFileId,
         showName,
+        artworkUrl,
         episodeTitle,
         customEpisodeTitle,
         originalFileName,
@@ -3523,6 +3752,7 @@ export function registerPipelineRoutes(app: Express): void {
         sourceUrl?: string;
         driveFileId?: string;
         showName?: string;
+        artworkUrl?: string;
         episodeTitle?: string;
         customEpisodeTitle?: string;
         originalFileName?: string;
@@ -3575,6 +3805,10 @@ export function registerPipelineRoutes(app: Express): void {
         showName.trim().toLowerCase() !== 'general podcasts'
           ? showName.trim().slice(0, 300)
           : undefined;
+      const explicitArtworkUrl =
+        typeof artworkUrl === 'string' && /^https?:\/\//i.test(artworkUrl.trim())
+          ? artworkUrl.trim().slice(0, 1024)
+          : undefined;
 
       const newJob: ServerPipelineJobState = {
         jobId,
@@ -3588,6 +3822,7 @@ export function registerPipelineRoutes(app: Express): void {
         ...(explicitShowName
           ? { showName: explicitShowName, hasCustomShowName: true }
           : {}),
+        ...(explicitArtworkUrl ? { artworkUrl: explicitArtworkUrl } : {}),
         status: 'queued',
         stage: initialStage,
         progress: {
@@ -4043,6 +4278,13 @@ export function registerPipelineRoutes(app: Express): void {
           itemId: string;
           cut: boolean;
           saveAsSignature?: boolean;
+          learnBookendCues?: boolean;
+          bookendCueMode?:
+            | 'entry_and_exit'
+            | 'shared_both'
+            | 'entry_only'
+            | 'exit_only';
+          bookendCueWindowSec?: number;
           label?: string;
           category?: string;
           startSec?: number;
@@ -4069,6 +4311,11 @@ export function registerPipelineRoutes(app: Express): void {
           'General Podcasts'
         );
         if (sanitizedShow !== ctx.job.showName || !ctx.driveHierarchyCreated) {
+          if (sanitizedShow !== ctx.job.showName) {
+            ctx.coverJpgPath = undefined;
+            ctx.artworkUrl = undefined;
+            ctx.job.artworkUrl = undefined;
+          }
           ctx.job.showName = sanitizedShow;
           ctx.driveHierarchy = await ensureNestedDriveWorkspaceHierarchy(
             ctx.accessToken,
@@ -4182,6 +4429,122 @@ export function registerPipelineRoutes(app: Express): void {
           );
           if (isNew) newlyLearned++;
         }
+
+        if (dec?.learnBookendCues) {
+          const cueWinSec = Math.max(
+            1.2,
+            Math.min(8.0, Number(dec.bookendCueWindowSec) || 3.0)
+          );
+          const cueMode = dec.bookendCueMode || 'entry_and_exit';
+          const showBase = ctx.job.showName || 'Podcast';
+          const segDur = effectiveEnd - effectiveStart;
+
+          if (
+            (cueMode === 'entry_and_exit' || cueMode === 'entry_only') &&
+            segDur >= cueWinSec
+          ) {
+            const entryEnd = Math.min(effectiveEnd, effectiveStart + cueWinSec);
+            const entryLabel = formatBookendRolePrefix(
+              'entry',
+              `${showBase} Midroll Entry Tone`
+            );
+            applyJobProgressInMemory(ctx.job, {
+              phase: 'stage4',
+              percent: 87,
+              subLabel: `Learning Bookend Entry Cue (${cueWinSec.toFixed(1)}s)`,
+              detail: 'Saving entry tone fingerprint to run first in Stage 1',
+              waitingOn: 'Firestore & Drive',
+              hitsFound: finalSegmentsToStrip.length,
+            });
+            const isNewEntry = await incorporateApprovedAdSignature(
+              ctx,
+              {
+                category: effectiveCategory,
+                label: entryLabel,
+                startTime: effectiveStart,
+                endTime: entryEnd,
+                reason: `Bookend Entry Audio Cue (${formatSec(
+                  effectiveStart
+                )}–${formatSec(entryEnd)})`,
+                respectManualTrim: true,
+              },
+              'manual-ui'
+            );
+            if (isNewEntry) newlyLearned++;
+          }
+
+          if (
+            (cueMode === 'entry_and_exit' || cueMode === 'exit_only') &&
+            segDur >= cueWinSec
+          ) {
+            const exitStart = Math.max(
+              effectiveStart,
+              effectiveEnd - cueWinSec
+            );
+            const exitLabel = formatBookendRolePrefix(
+              'exit',
+              `${showBase} Midroll Exit Tone`
+            );
+            applyJobProgressInMemory(ctx.job, {
+              phase: 'stage4',
+              percent: 88,
+              subLabel: `Learning Bookend Exit Cue (${cueWinSec.toFixed(1)}s)`,
+              detail: 'Saving exit tone fingerprint to run first in Stage 1',
+              waitingOn: 'Firestore & Drive',
+              hitsFound: finalSegmentsToStrip.length,
+            });
+            const isNewExit = await incorporateApprovedAdSignature(
+              ctx,
+              {
+                category: effectiveCategory,
+                label: exitLabel,
+                startTime: exitStart,
+                endTime: effectiveEnd,
+                reason: `Bookend Exit Audio Cue (${formatSec(
+                  exitStart
+                )}–${formatSec(effectiveEnd)})`,
+                respectManualTrim: true,
+              },
+              'manual-ui'
+            );
+            if (isNewExit) newlyLearned++;
+          }
+
+          if (cueMode === 'shared_both' && segDur >= cueWinSec) {
+            const sharedEnd = Math.min(
+              effectiveEnd,
+              effectiveStart + cueWinSec
+            );
+            const sharedLabel = formatBookendRolePrefix(
+              'both',
+              `${showBase} Midroll Shared Bookend Tone`
+            );
+            applyJobProgressInMemory(ctx.job, {
+              phase: 'stage4',
+              percent: 87,
+              subLabel: `Learning Shared Bookend Cue (${cueWinSec.toFixed(1)}s)`,
+              detail:
+                'Saving shared entry/exit tone fingerprint to run first in Stage 1',
+              waitingOn: 'Firestore & Drive',
+              hitsFound: finalSegmentsToStrip.length,
+            });
+            const isNewShared = await incorporateApprovedAdSignature(
+              ctx,
+              {
+                category: effectiveCategory,
+                label: sharedLabel,
+                startTime: effectiveStart,
+                endTime: sharedEnd,
+                reason: `Shared Bookend Entry/Exit Audio Cue (${formatSec(
+                  effectiveStart
+                )}–${formatSec(sharedEnd)})`,
+                respectManualTrim: true,
+              },
+              'manual-ui'
+            );
+            if (isNewShared) newlyLearned++;
+          }
+        }
       }
 
       ctx.learnedSignaturesCount =
@@ -4250,6 +4613,9 @@ export function registerPipelineRoutes(app: Express): void {
           'General Podcasts'
         );
         if (sanitizedShow !== ctx.job.showName) {
+          ctx.coverJpgPath = undefined;
+          ctx.artworkUrl = undefined;
+          ctx.job.artworkUrl = undefined;
           ctx.job.showName = sanitizedShow;
           if (action === 'save-as-is') {
             ctx.driveHierarchy = await ensureNestedDriveWorkspaceHierarchy(
@@ -4468,6 +4834,323 @@ export function registerPipelineRoutes(app: Express): void {
     });
   });
 
+  // 0-Token Re-Cut from Saved Cut Log:
+  // Re-renders a completed job's clean MP3 directly from its already-approved removedAdTimestamps
+  // without running Stage 1 or Stage 2 AI, and uploads under the full non-truncated episode title.
+  app.post('/api/pipeline/recut-from-saved-log', async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || '';
+      const accessToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+      if (!accessToken) {
+        return res.status(401).json({
+          error: 'Google Drive access token required to restore clean MP3.',
+        });
+      }
+
+      const {
+        jobId,
+        inputType = 'url',
+        sourceUrl = '',
+        driveFileId = '',
+        showName = 'General Podcasts',
+        artworkUrl = '',
+        episodeTitle = 'Podcast Episode',
+        originalFileName = '',
+        saveOriginalToDrive = false,
+        outputFolderName = 'PodCut Studio Library',
+        targetFolderId = 'root',
+        removedAdTimestamps = [],
+        stage1MatchedCount = 0,
+        learnedSignaturesCount = 0,
+        candidateClipsCount = 0,
+        candidateDurationSec = 0,
+        firebaseIdToken,
+      } = (req.body || {}) as {
+        jobId?: string;
+        inputType?: 'url' | 'drive';
+        sourceUrl?: string;
+        driveFileId?: string;
+        showName?: string;
+        artworkUrl?: string;
+        episodeTitle?: string;
+        originalFileName?: string;
+        saveOriginalToDrive?: boolean;
+        outputFolderName?: string;
+        targetFolderId?: string;
+        removedAdTimestamps?: string[];
+        stage1MatchedCount?: number;
+        learnedSignaturesCount?: number;
+        candidateClipsCount?: number;
+        candidateDurationSec?: number;
+        firebaseIdToken?: string;
+      };
+
+      const parseClockToSec = (clock: string): number | null => {
+        const parts = clock
+          .trim()
+          .split(':')
+          .map((p) => Number(p));
+        if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+        if (parts.length === 2) {
+          return parts[0] * 60 + parts[1];
+        }
+        if (parts.length === 3) {
+          return parts[0] * 3600 + parts[1] * 60 + parts[2];
+        }
+        return null;
+      };
+
+      const parsedSegments: Array<{
+        category: string;
+        label: string;
+        startTime: number;
+        endTime: number;
+        reason: string;
+      }> = [];
+
+      for (const rawLine of Array.isArray(removedAdTimestamps)
+        ? removedAdTimestamps
+        : []) {
+        const m = String(rawLine).match(
+          /^\[([0-9:.\s]+)\s*-\s*([0-9:.\s]+)\]\s*([^:]+):\s*(.*)$/
+        );
+        if (!m) continue;
+        const startSec = parseClockToSec(m[1]);
+        const endSec = parseClockToSec(m[2]);
+        if (
+          startSec === null ||
+          endSec === null ||
+          endSec <= startSec + 0.2
+        ) {
+          continue;
+        }
+        parsedSegments.push({
+          category: 'mid-roll-ad',
+          label: m[3].trim() || 'Confirmed Ad Cut',
+          startTime: startSec,
+          endTime: endSec,
+          reason: m[4].trim() || 'Restored from saved cut log',
+        });
+      }
+
+      if (parsedSegments.length === 0) {
+        return res.status(400).json({
+          error:
+            'No valid [MM:SS - MM:SS] cut timestamps found in this job’s saved cut log.',
+        });
+      }
+
+      const activeJobId =
+        (jobId && jobId.trim()) ||
+        `job-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const existingServerJob = pipelineJobsMap.get(activeJobId);
+      const ownerId =
+        existingServerJob?.ownerId ||
+        extractUidFromFirebaseJwt(firebaseIdToken) ||
+        'anonymous';
+
+      const jobState: ServerPipelineJobState = existingServerJob || {
+        jobId: activeJobId,
+        ownerId,
+        inputType: inputType === 'drive' ? 'drive' : 'url',
+        sourceUrl: sourceUrl || '',
+        ...(driveFileId ? { driveFileId } : {}),
+        status: 'running',
+        stage: 'Restoring Clean MP3 from saved cut timestamps (0 AI tokens)...',
+        showName: showName || 'General Podcasts',
+        ...(typeof artworkUrl === 'string' && /^https?:\/\//i.test(artworkUrl.trim())
+          ? { artworkUrl: artworkUrl.trim().slice(0, 1024) }
+          : {}),
+        episodeTitle: episodeTitle || 'Podcast Episode',
+        hasCustomShowName: true,
+        hasCustomEpisodeTitle: true,
+        ...(originalFileName ? { originalFileName } : {}),
+        saveOriginalToDrive: Boolean(saveOriginalToDrive),
+        stage1MatchedCount: Number(stage1MatchedCount) || 0,
+        learnedSignaturesCount: Number(learnedSignaturesCount) || 0,
+        candidateClipsCount: Number(candidateClipsCount) || 0,
+        candidateDurationSec: Number(candidateDurationSec) || 0,
+        removedAdTimestamps,
+      };
+
+      jobState.status = 'running';
+      jobState.episodeTitle = episodeTitle || jobState.episodeTitle;
+      jobState.showName = showName || jobState.showName;
+      jobState.stage =
+        'Restoring Clean MP3 from saved cut timestamps (0 AI tokens)...';
+      applyJobProgressInMemory(jobState, {
+        phase: 'stage4',
+        percent: 50,
+        subLabel: 'Downloading source audio for 0-token re-cut',
+        detail: `Applying ${parsedSegments.length} saved cut timestamp(s)`,
+        waitingOn: inputType === 'drive' ? 'Google Drive' : 'Podcast Host',
+        hitsFound: parsedSegments.length,
+        jobStartedAt: Date.now(),
+      });
+      await syncJobToFirestoreRest(jobState, firebaseIdToken);
+
+      void (async () => {
+        const safePrefix = path.join(
+          os.tmpdir(),
+          `podcut_recut_${activeJobId.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+        );
+        const tmpFilesToClean: string[] = [];
+        try {
+          let audioBuffer: Buffer;
+          let mimeType = 'audio/mpeg';
+          let tmpInputPath = `${safePrefix}_source.mp3`;
+
+          if (jobState.inputType === 'url' && jobState.sourceUrl) {
+            const resolved = await resolveAndFetchPodcastAudioFromUrl(
+              jobState.sourceUrl,
+              accessToken
+            );
+            audioBuffer = resolved.audioBuffer;
+            mimeType = resolved.mimeType;
+            const extMatch = resolved.fileName.match(
+              /\.(mp3|m4a|wav|ogg|aac|webm)$/i
+            );
+            const sourceExt = extMatch ? extMatch[0].toLowerCase() : '.mp3';
+            tmpInputPath = `${safePrefix}_source${sourceExt}`;
+          } else if (jobState.driveFileId) {
+            const dlRes = await fetch(
+              `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+                jobState.driveFileId
+              )}?alt=media&supportsAllDrives=true`,
+              {
+                headers: { Authorization: `Bearer ${accessToken}` },
+              }
+            );
+            if (!dlRes.ok) {
+              throw new Error(
+                `Could not download source Drive file (${dlRes.status}).`
+              );
+            }
+            audioBuffer = Buffer.from(await dlRes.arrayBuffer());
+          } else {
+            throw new Error(
+              'Missing sourceUrl or driveFileId to re-cut this episode.'
+            );
+          }
+
+          tmpFilesToClean.push(tmpInputPath);
+          await fs.promises.writeFile(tmpInputPath, audioBuffer);
+
+          const probedDur = await getExactDurationWithFfprobe(tmpInputPath);
+          const totalDurationSec =
+            probedDur && probedDur > 1
+              ? probedDur
+              : Math.max(
+                  ...parsedSegments.map((s) => s.endTime + 10),
+                  600
+                );
+
+          const effectiveShow = sanitizeDriveEntryName(
+            jobState.showName || 'General Podcasts',
+            'General Podcasts'
+          );
+          const driveHierarchy = await ensureNestedDriveWorkspaceHierarchy(
+            accessToken,
+            targetFolderId || 'root',
+            outputFolderName || 'PodCut Studio Library',
+            effectiveShow
+          );
+
+          const tempCtx: PendingJobContext = {
+            createdAtMs: Date.now(),
+            lastTouchedMs: Date.now(),
+            job: jobState,
+            accessToken,
+            firebaseIdToken,
+            outputFolderName: outputFolderName || 'PodCut Studio Library',
+            targetFolderId: targetFolderId || 'root',
+            tmpInputPath,
+            tmpFilesToClean,
+            safePrefix,
+            audioBuffer,
+            mimeType,
+            totalDurationSec,
+            scanPcmWavBuf: null,
+            stage3AdReviewItems: [],
+            driveHierarchy,
+            driveHierarchyCreated: true,
+            ...(jobState.artworkUrl ? { artworkUrl: jobState.artworkUrl } : {}),
+            sourceAudioPath: tmpInputPath,
+            verifiedAdSegments: [],
+            candidateClipsCount: Number(candidateClipsCount) || 0,
+            candidateDurationSec: Number(candidateDurationSec) || 0,
+            stage1MatchedCount: Number(stage1MatchedCount) || 0,
+            learnedSignaturesCount: Number(learnedSignaturesCount) || 0,
+          };
+
+          await finalizeStage4AndUploadToDrive(
+            tempCtx,
+            parsedSegments,
+            'Restored from Saved Cut Log (0 AI Tokens)'
+          );
+        } catch (recutErr: unknown) {
+          const msg =
+            recutErr instanceof Error
+              ? recutErr.message
+              : 'Failed to re-cut episode from saved log.';
+          jobState.status = 'failed';
+          jobState.errorMessage = msg;
+          jobState.stage = `Restore failed: ${msg}`.slice(0, 500);
+          pipelineJobsMap.set(activeJobId, { ...jobState });
+          await syncJobToFirestoreRest(jobState, firebaseIdToken);
+          await cleanupTmpFilesList(tmpFilesToClean);
+        }
+      })();
+
+      return res.json({ ok: true, job: jobState });
+    } catch (err: unknown) {
+      return res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Failed to start 0-token restore.',
+      });
+    }
+  });
+
+  // Cached iTunes / Apple Podcasts show artwork lookup for consistent UI & RSS thumbnails
+  app.get('/api/artwork/resolve', async (req, res) => {
+    try {
+      const showName = String(req.query.showName || '').trim();
+      if (!showName || isUnresolvedOrGenericShowName(showName)) {
+        return res.json({ artworkUrl: null });
+      }
+      const artworkUrl = await lookupShowArtworkUrlFromItunes(showName);
+      return res.json({ artworkUrl: artworkUrl || null });
+    } catch {
+      return res.json({ artworkUrl: null });
+    }
+  });
+
+  // Built-in isolated audio cues catalog & instant WAV preview streaming
+  app.get('/api/signatures/built-in-cues', (_req, res) => {
+    return res.json({ cues: BUILT_IN_BOOKEND_CUES });
+  });
+
+  app.get('/api/signatures/built-in-cues/:signatureId/audio', async (req, res) => {
+    const sigId = String(req.params.signatureId || '').trim();
+    const resolved = resolveBuiltInCueWavPath(sigId);
+    if (!resolved) {
+      return res.status(404).json({ error: 'Built-in audio cue not found.' });
+    }
+    try {
+      const buf = await fs.promises.readFile(resolved.wavPath);
+      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader(
+        'X-Signature-Audio-Name',
+        encodeURIComponent(resolved.cue.audioFileName)
+      );
+      return res.send(buf);
+    } catch {
+      return res.status(500).json({ error: 'Failed to read built-in cue WAV.' });
+    }
+  });
+
   // Sync/Export Saved Firestore Ad Signatures into Google Drive /[rootFolderName]/Ad Signatures/[Show_Name]
   app.post('/api/signatures/sync-to-drive', async (req, res) => {
     try {
@@ -4629,10 +5312,36 @@ export function registerPipelineRoutes(app: Express): void {
             sig.signatureId
           ).replace(/\s+/g, '_');
 
+          let adClipDriveFileId: string | undefined;
+          let adClipFileName: string | undefined;
+          const builtInWav = resolveBuiltInCueWavPath(
+            sig.signatureId,
+            sig.label,
+            sig.fingerprintHash
+          );
+          if (builtInWav) {
+            try {
+              const wavBuf = await fs.promises.readFile(builtInWav.wavPath);
+              const clipName = `${safeBase}_ad_clip.wav`;
+              const uploadedClip = await upsertBufferToGoogleDrive(
+                accessToken,
+                hierarchy.adSignaturesShowFolderId,
+                clipName,
+                'audio/wav',
+                wavBuf
+              );
+              adClipDriveFileId = uploadedClip.id;
+              adClipFileName = clipName;
+            } catch (clipUploadErr) {
+              console.warn('Built-in cue WAV Drive upload warning:', clipUploadErr);
+            }
+          }
+
           const jsonBuf = Buffer.from(
             JSON.stringify(
               {
                 ...sig,
+                ...(adClipDriveFileId ? { adClipDriveFileId, adClipFileName } : {}),
                 exportedAt: new Date().toISOString(),
               },
               null,
@@ -4844,18 +5553,9 @@ export function registerPipelineRoutes(app: Express): void {
     }
   });
 
-  // Stream the isolated _ad_clip.wav from Google Drive for an Ad Signature
+  // Stream the isolated _ad_clip.wav from Google Drive or built-in cue storage for an Ad Signature
   app.post('/api/signatures/audio', async (req, res) => {
     try {
-      const authHeader = req.headers.authorization || '';
-      const accessToken = authHeader.replace(/^Bearer\s+/i, '').trim();
-      if (!accessToken) {
-        return res.status(401).json({
-          error:
-            'Please sign in with Google to stream saved Ad Signature audio clips from Google Drive.',
-        });
-      }
-
       const {
         driveSignatureFileLink,
         showName = '',
@@ -4867,6 +5567,35 @@ export function registerPipelineRoutes(app: Express): void {
         label?: string;
         signatureId?: string;
       };
+
+      const builtInFast = resolveBuiltInCueWavPath(signatureId, label);
+      if (builtInFast && !driveSignatureFileLink) {
+        const wavBuf = await fs.promises.readFile(builtInFast.wavPath);
+        res.setHeader('Content-Type', 'audio/wav');
+        res.setHeader(
+          'X-Signature-Audio-Name',
+          encodeURIComponent(builtInFast.cue.audioFileName)
+        );
+        return res.send(wavBuf);
+      }
+
+      const authHeader = req.headers.authorization || '';
+      const accessToken = authHeader.replace(/^Bearer\s+/i, '').trim();
+      if (!accessToken) {
+        if (builtInFast) {
+          const wavBuf = await fs.promises.readFile(builtInFast.wavPath);
+          res.setHeader('Content-Type', 'audio/wav');
+          res.setHeader(
+            'X-Signature-Audio-Name',
+            encodeURIComponent(builtInFast.cue.audioFileName)
+          );
+          return res.send(wavBuf);
+        }
+        return res.status(401).json({
+          error:
+            'Please sign in with Google to stream saved Ad Signature audio clips from Google Drive.',
+        });
+      }
 
       const driveHeaders = { Authorization: `Bearer ${accessToken}` };
 
@@ -5024,6 +5753,16 @@ export function registerPipelineRoutes(app: Express): void {
       }
 
       if (!targetClipFileId) {
+        const builtInWav = resolveBuiltInCueWavPath(signatureId, label);
+        if (builtInWav) {
+          const wavBuf = await fs.promises.readFile(builtInWav.wavPath);
+          res.setHeader('Content-Type', 'audio/wav');
+          res.setHeader(
+            'X-Signature-Audio-Name',
+            encodeURIComponent(builtInWav.cue.audioFileName)
+          );
+          return res.send(wavBuf);
+        }
         return res.status(404).json({
           error:
             'No isolated _ad_clip.wav audio file was found in Google Drive for this signature.',

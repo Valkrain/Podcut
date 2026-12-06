@@ -17,6 +17,8 @@ import {
   RssFeedEpisodeCandidate,
   SavedSourceFeed,
 } from '../types/podcast';
+import { seedShowArtworkCache } from '../utils/showArtwork';
+import { ShowArtworkThumb } from './ShowArtworkThumb';
 
 interface RssEpisodePickerModalProps {
   isOpen: boolean;
@@ -124,6 +126,12 @@ export const RssEpisodePickerModal: React.FC<RssEpisodePickerModalProps> = ({
       setFeed(loaded);
       const resolvedShowName =
         initialShowName.trim() || savedFeed?.showName || loaded.showName || '';
+      if (loaded.artworkUrl) {
+        seedShowArtworkCache(
+          resolvedShowName || loaded.showName,
+          loaded.artworkUrl
+        );
+      }
       if (resolvedShowName) {
         setShowNameInput(resolvedShowName);
       }
@@ -161,6 +169,12 @@ export const RssEpisodePickerModal: React.FC<RssEpisodePickerModalProps> = ({
     );
 
     if (initialFeed) {
+      if (initialFeed.artworkUrl) {
+        seedShowArtworkCache(
+          initialShowName || savedFeed?.showName || initialFeed.showName,
+          initialFeed.artworkUrl
+        );
+      }
       setFeed(initialFeed);
       setLoadError(null);
       setIsLoading(false);
@@ -255,9 +269,12 @@ export const RssEpisodePickerModal: React.FC<RssEpisodePickerModalProps> = ({
         {/* Header */}
         <div className="flex items-start justify-between gap-3 pb-3 border-b border-[#532b88]">
           <div className="flex items-start gap-3 min-w-0">
-            <div className="p-2.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-400 shrink-0">
-              <Rss className="w-5 h-5" />
-            </div>
+            <ShowArtworkThumb
+              showName={effectiveShowName}
+              explicitUrl={feed?.artworkUrl || savedFeed?.artworkUrl}
+              size="lg"
+              fallbackKind="rss"
+            />
             <div className="min-w-0 space-y-1">
               <div className="flex flex-wrap items-center gap-2">
                 <h3 className="font-display text-lg font-bold text-purple-50 leading-tight">

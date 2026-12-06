@@ -472,10 +472,239 @@ export function extractServerPcmAcousticFingerprint(
   };
 }
 
+export type BookendCueRole = 'entry' | 'exit' | 'both';
+
+export function getSignatureBookendRole(
+  label?: string | null
+): BookendCueRole | null {
+  const raw = String(label || '').trim();
+  if (/^\[BOOKEND_ENTRY\]/i.test(raw)) return 'entry';
+  if (/^\[BOOKEND_EXIT\]/i.test(raw)) return 'exit';
+  if (/^\[BOOKEND_BOTH\]/i.test(raw)) return 'both';
+  return null;
+}
+
+export function stripBookendRolePrefix(label?: string | null): string {
+  return String(label || '')
+    .replace(/^\[BOOKEND_(?:ENTRY|EXIT|BOTH)\]\s*/i, '')
+    .trim();
+}
+
+export function formatBookendRolePrefix(
+  role: BookendCueRole,
+  baseLabel: string
+): string {
+  const clean = stripBookendRolePrefix(baseLabel) || 'Midroll Audio Cue';
+  const tag =
+    role === 'entry'
+      ? '[BOOKEND_ENTRY]'
+      : role === 'exit'
+      ? '[BOOKEND_EXIT]'
+      : '[BOOKEND_BOTH]';
+  return `${tag} ${clean}`.slice(0, 280);
+}
+
+interface BookendCueOccurrence {
+  signature: ServerAdSignature;
+  role: BookendCueRole;
+  startTime: number;
+  endTime: number;
+  confidence: number;
+}
+
+function normalizeBandMajorInPlaceToUnit(
+  bandMajor: Float32Array,
+  targetFrames: number,
+  out: Float32Array
+): Float32Array {
+  for (let b = 0; b < FP_BANDS; b++) {
+    const base = b * targetFrames;
+    let sum = 0;
+    for (let i = 0; i < targetFrames; i++) sum += bandMajor[base + i];
+    const mean = sum / targetFrames;
+    let sq = 0;
+    for (let i = 0; i < targetFrames; i++) {
+      const d = bandMajor[base + i] - mean;
+      sq += d * d;
+    }
+    const std = Math.max(0.25, Math.sqrt(sq / targetFrames));
+    for (let i = 0; i < targetFrames; i++) {
+      const z = (bandMajor[base + i] - mean) / std;
+      out[base + i] = Math.max(0, Math.min(1, (z + 2.5) / 5.0));
+    }
+  }
+  return out;
+}
+
+function computeUnitBandMajorMae(a: Float32Array, b: Float32Array): number {
+  const n = Math.min(a.length, b.length);
+  if (n === 0) return 1;
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    sum += Math.abs(a[i] - b[i]);
+  }
+  return sum / n;
+}
+
+function scanSingleBookendCueOccurrences(
+  spectral: { frames: Float32Array; numFrames: number; hopSec: number },
+  totalDurationSec: number,
+  sig: ServerAdSignature,
+  role: BookendCueRole
+): BookendCueOccurrence[] {
+  const sigDur = Math.max(0.7, Math.min(15.0, sig.durationSec));
+  if (sigDur > totalDurationSec - 2.0) return [];
+
+  const sigHead = decodeV2BandMajorHex(sig.headFingerprint);
+  const sigFull = decodeV2BandMajorHex(sig.fullFingerprint);
+  if (!sigHead || !sigFull) return [];
+
+  const candHeadBuf = new Float32Array(FP_BANDS * sigHead.targetFrames);
+  const candHeadNorm = new Float32Array(FP_BANDS * sigHead.targetFrames);
+  const candFullBuf = new Float32Array(FP_BANDS * sigFull.targetFrames);
+  const candFullNorm = new Float32Array(FP_BANDS * sigFull.targetFrames);
+  const headDur = Math.min(sigDur, 4.0);
+  const maxStart = Math.max(0, totalDurationSec - sigDur);
+
+  const coarsePeaks: number[] = [];
+  for (let t = 0; t <= maxStart + 0.05; t += 0.12) {
+    sampleSpectralWindowBandMajorInto(
+      spectral.frames,
+      spectral.numFrames,
+      spectral.hopSec,
+      t,
+      t + headDur,
+      sigHead.targetFrames,
+      candHeadBuf
+    );
+    normalizeBandMajorInPlaceToUnit(
+      candHeadBuf,
+      sigHead.targetFrames,
+      candHeadNorm
+    );
+    const hStats = compareV2BandMajorVectors(
+      sigHead.values,
+      candHeadNorm,
+      sigHead.targetFrames,
+      0.045
+    );
+    const hMae = computeUnitBandMajorMae(sigHead.values, candHeadNorm);
+    const coarseOk =
+      hMae <= 0.145 &&
+      ((hStats.meanR >= 0.56 && hStats.minBandR >= 0.22) ||
+        (hStats.top3MeanR >= 0.64 && hStats.secondMinBandR >= 0.36));
+    if (coarseOk) {
+      if (
+        coarsePeaks.length === 0 ||
+        t - coarsePeaks[coarsePeaks.length - 1] > Math.max(0.6, sigDur * 0.4)
+      ) {
+        coarsePeaks.push(t);
+      }
+    }
+  }
+
+  const rawHits: BookendCueOccurrence[] = [];
+  const durDeltas = [0, -0.08, 0.08];
+
+  for (const peakT of coarsePeaks) {
+    const fineStart = Math.max(0, peakT - 0.35);
+    const fineEnd = Math.min(maxStart, peakT + 0.35);
+    let bestT = peakT;
+    let bestDur = sigDur;
+    let bestScore = -1;
+    let bestMae = 1;
+    let bestStats: V2SpectralMatchStats | null = null;
+
+    for (let ft = fineStart; ft <= fineEnd + 0.001; ft += 0.04) {
+      for (const dd of durDeltas) {
+        const testDur = Math.max(0.65, sigDur + dd);
+        if (ft + testDur > totalDurationSec) continue;
+        sampleSpectralWindowBandMajorInto(
+          spectral.frames,
+          spectral.numFrames,
+          spectral.hopSec,
+          ft,
+          ft + testDur,
+          sigFull.targetFrames,
+          candFullBuf
+        );
+        normalizeBandMajorInPlaceToUnit(
+          candFullBuf,
+          sigFull.targetFrames,
+          candFullNorm
+        );
+        const fStats = compareV2BandMajorVectors(
+          sigFull.values,
+          candFullNorm,
+          sigFull.targetFrames,
+          0.045
+        );
+        const fMae = computeUnitBandMajorMae(sigFull.values, candFullNorm);
+        const score = Math.max(fStats.meanR, fStats.top3MeanR * 0.96);
+        if (score > bestScore) {
+          bestScore = score;
+          bestMae = fMae;
+          bestStats = fStats;
+          bestT = ft;
+          bestDur = testDur;
+        }
+      }
+    }
+
+    if (!bestStats) continue;
+    const tonePassed =
+      bestMae <= 0.095 &&
+      ((bestScore >= 0.81 && bestStats.secondMinBandR >= 0.56) ||
+        (bestScore >= 0.85 &&
+          bestStats.top3MeanR >= 0.86 &&
+          bestStats.secondMinBandR >= 0.45));
+
+    if (tonePassed) {
+      rawHits.push({
+        signature: sig,
+        role,
+        startTime: Number(bestT.toFixed(2)),
+        endTime: Number(Math.min(totalDurationSec, bestT + bestDur).toFixed(2)),
+        confidence: Number(Math.min(0.999, bestScore).toFixed(3)),
+      });
+    }
+  }
+
+  rawHits.sort((a, b) => b.confidence - a.confidence);
+  const nonOverlapping: BookendCueOccurrence[] = [];
+  for (const hit of rawHits) {
+    const overlaps = nonOverlapping.some(
+      (m) =>
+        Math.abs(hit.startTime - m.startTime) < Math.max(1.2, sigDur * 0.65)
+    );
+    if (!overlaps) {
+      nonOverlapping.push(hit);
+    }
+  }
+
+  let filteredHits = nonOverlapping;
+  if (filteredHits.length > 14) {
+    const highConf = filteredHits.filter((h) => h.confidence >= 0.88);
+    if (highConf.length >= 1 && highConf.length <= 12) {
+      filteredHits = highConf;
+    } else {
+      console.warn(
+        `[Stage 1 Bookend Guardrail] Ignored noisy bookend cue "${sig.label}" (${sig.signatureId}) — matched ${nonOverlapping.length} times.`
+      );
+      return [];
+    }
+  }
+
+  return filteredHits
+    .slice(0, 10)
+    .sort((a, b) => a.startTime - b.startTime);
+}
+
 /**
- * Stage 1 Matcher: Coarse-to-fine 4-band spectral Pearson matcher for v2 signatures
- * with adaptive end-boundary / DAI splice alignment and outlier-band tolerance,
- * plus strict split-half Pearson validation for legacy v1 signatures.
+ * Stage 1 Matcher:
+ * Phase 1A (Runs First): Rapid Bookend Audio Cue Detection & Mid-Roll Bracketing.
+ * Phase 1B: Coarse-to-fine 4-band spectral Pearson matcher for v2 signatures
+ * (automatically skipping any time ranges already bracketed by Phase 1A bookend cues).
  */
 export function scanEpisodeAgainstSavedSignatures(
   pcmWavBuf: Buffer,
@@ -489,6 +718,10 @@ export function scanEpisodeAgainstSavedSignatures(
   }) => void
 ): Array<{
   signature: ServerAdSignature;
+  secondarySignature?: ServerAdSignature;
+  isBookendBracket?: boolean;
+  entryCueRange?: { startTime: number; endTime: number };
+  exitCueRange?: { startTime: number; endTime: number };
   startTime: number;
   endTime: number;
   confidence: number;
@@ -500,6 +733,8 @@ export function scanEpisodeAgainstSavedSignatures(
   const MAX_HITS_PER_SIGNATURE = 4;
   const DEGENERATE_HITS_ABORT_LIMIT = 6;
   const MAX_STAGE1_COVERAGE_RATIO = 0.45;
+  const MIN_BOOKEND_BREAK_SEC = 10.0;
+  const MAX_BOOKEND_BREAK_SEC = 540.0; // up to 9 minutes between entry and exit tones
 
   const hasV2 = signatures.some((s) => s.headFingerprint.startsWith('v2:'));
   const spectral = hasV2
@@ -508,6 +743,10 @@ export function scanEpisodeAgainstSavedSignatures(
 
   const matched: Array<{
     signature: ServerAdSignature;
+    secondarySignature?: ServerAdSignature;
+    isBookendBracket?: boolean;
+    entryCueRange?: { startTime: number; endTime: number };
+    exitCueRange?: { startTime: number; endTime: number };
     startTime: number;
     endTime: number;
     confidence: number;
@@ -515,12 +754,210 @@ export function scanEpisodeAgainstSavedSignatures(
     seamTailTrimSec?: number;
   }> = [];
 
-  const totalSigs = signatures.length;
+  // Partition signatures so Bookend Cues run FIRST at the very front of Stage 1
+  const bookendCues: Array<{ sig: ServerAdSignature; role: BookendCueRole }> =
+    [];
+  const regularSignatures: ServerAdSignature[] = [];
+
+  for (const sig of signatures) {
+    const role = getSignatureBookendRole(sig.label);
+    if (role) {
+      // Only run bookend cues belonging to the same show or same network
+      if (sig.matchTier === 'same-show' || sig.matchTier === 'same-network') {
+        bookendCues.push({ sig, role });
+      }
+    } else {
+      regularSignatures.push(sig);
+    }
+  }
+
+  const totalSigs = bookendCues.length + regularSignatures.length;
   let checkedCount = 0;
   let lastReportedChecked = 0;
   let lastReportedMatched = 0;
 
-  for (const sig of signatures) {
+  // ===========================================================================
+  // PHASE 1A (FRONT OF STAGE 1): Detect Entry & Exit Audio Cues and Bracket Mid-Rolls
+  // ===========================================================================
+  if (spectral && bookendCues.length > 0) {
+    const entryPool: BookendCueOccurrence[] = [];
+    const exitPool: BookendCueOccurrence[] = [];
+
+    for (const { sig, role } of bookendCues) {
+      checkedCount++;
+      const hits = scanSingleBookendCueOccurrences(
+        spectral,
+        totalDurationSec,
+        sig,
+        role
+      );
+      for (const h of hits) {
+        if (role === 'entry' || role === 'both') {
+          entryPool.push(h);
+        }
+        if (role === 'exit' || role === 'both') {
+          exitPool.push(h);
+        }
+      }
+    }
+
+    // If user only saved Entry cues (or only Exit cues) and the podcast uses that same tone on both ends,
+    // allow pairing consecutive occurrences of that single cue as entry -> exit.
+    if (entryPool.length >= 2 && exitPool.length === 0) {
+      exitPool.push(...entryPool);
+    } else if (exitPool.length >= 2 && entryPool.length === 0) {
+      entryPool.push(...exitPool);
+    }
+
+    const dedupeCuePool = (
+      pool: BookendCueOccurrence[]
+    ): BookendCueOccurrence[] => {
+      const byConf = [...pool].sort((a, b) => b.confidence - a.confidence);
+      const kept: BookendCueOccurrence[] = [];
+      for (const item of byConf) {
+        if (
+          !kept.some((k) => Math.abs(k.startTime - item.startTime) < 1.2)
+        ) {
+          kept.push(item);
+        }
+      }
+      return kept.sort((a, b) => a.startTime - b.startTime);
+    };
+
+    const sortedEntries = dedupeCuePool(entryPool);
+    const sortedExits = dedupeCuePool(exitPool);
+    const allSortedCues = dedupeCuePool([...sortedEntries, ...sortedExits]);
+    const consumedExitIndices = new Set<number>();
+    let lastBracketEndSec = -10;
+    const MAX_CONSECUTIVE_SPOT_GAP_SEC = 165.0; // max gap between back-to-back spots in a multi-spot break
+
+    for (let eIdx = 0; eIdx < sortedEntries.length; eIdx++) {
+      const entryHit = sortedEntries[eIdx];
+      if (entryHit.startTime < lastBracketEndSec + 2.0) {
+        continue;
+      }
+
+      // Find the earliest valid Exit Cue after this Entry Cue
+      let chosenExitIdx = -1;
+      for (let xIdx = 0; xIdx < sortedExits.length; xIdx++) {
+        if (consumedExitIndices.has(xIdx)) continue;
+        const exitHit = sortedExits[xIdx];
+        if (exitHit.startTime < entryHit.endTime + 4.0) continue;
+        const spanDur = exitHit.endTime - entryHit.startTime;
+        if (
+          spanDur >= MIN_BOOKEND_BREAK_SEC &&
+          spanDur <= MAX_BOOKEND_BREAK_SEC
+        ) {
+          chosenExitIdx = xIdx;
+          break;
+        }
+      }
+
+      if (chosenExitIdx === -1) continue;
+
+      // Chain contiguous cues in a multi-spot mid-roll break:
+      // If additional Exit Cues occur later within MAX_BOOKEND_BREAK_SEC and every consecutive cue
+      // inside [entryHit, candidateExit] is separated by <= MAX_CONSECUTIVE_SPOT_GAP_SEC,
+      // extend the bracket to the final Exit Cue of this contiguous mid-roll cluster.
+      for (let xIdx = chosenExitIdx + 1; xIdx < sortedExits.length; xIdx++) {
+        if (consumedExitIndices.has(xIdx)) continue;
+        const candExit = sortedExits[xIdx];
+        const totalSpan = candExit.endTime - entryHit.startTime;
+        if (totalSpan > MAX_BOOKEND_BREAK_SEC) break;
+
+        // Verify that from entryHit to candExit there is no gap > MAX_CONSECUTIVE_SPOT_GAP_SEC between cues
+        let chainPrevEnd = entryHit.endTime;
+        let chainContinuous = true;
+        for (const c of allSortedCues) {
+          if (c.startTime <= entryHit.startTime + 0.5) continue;
+          if (c.endTime > candExit.endTime + 0.5) break;
+          if (c.startTime - chainPrevEnd > MAX_CONSECUTIVE_SPOT_GAP_SEC) {
+            chainContinuous = false;
+            break;
+          }
+          chainPrevEnd = Math.max(chainPrevEnd, c.endTime);
+        }
+
+        if (
+          chainContinuous &&
+          candExit.startTime - chainPrevEnd <= MAX_CONSECUTIVE_SPOT_GAP_SEC
+        ) {
+          consumedExitIndices.add(chosenExitIdx);
+          chosenExitIdx = xIdx;
+        } else {
+          break;
+        }
+      }
+
+      const exitHit = sortedExits[chosenExitIdx];
+
+      // Guard against a stray false-positive Entry Cue isolated far (>165s) before the true Entry Cue
+      let isolatedStrayEntry = false;
+      for (let nextE = eIdx + 1; nextE < sortedEntries.length; nextE++) {
+        const candEntry = sortedEntries[nextE];
+        if (candEntry.endTime >= exitHit.startTime - 4.0) break;
+        // Check if there is any cue between entryHit and candEntry within 165s
+        const hasBridgeCue = allSortedCues.some(
+          (c) =>
+            c.startTime > entryHit.endTime + 2.0 &&
+            c.startTime <= entryHit.endTime + MAX_CONSECUTIVE_SPOT_GAP_SEC &&
+            c.endTime <= candEntry.endTime + 0.5
+        );
+        if (
+          !hasBridgeCue &&
+          candEntry.startTime - entryHit.endTime > MAX_CONSECUTIVE_SPOT_GAP_SEC &&
+          exitHit.endTime - candEntry.startTime >= MIN_BOOKEND_BREAK_SEC
+        ) {
+          isolatedStrayEntry = true;
+          break;
+        }
+      }
+      if (isolatedStrayEntry) {
+        continue;
+      }
+
+      consumedExitIndices.add(chosenExitIdx);
+      lastBracketEndSec = exitHit.endTime;
+
+      const avgConf = Number(
+        ((entryHit.confidence + exitHit.confidence) / 2).toFixed(3)
+      );
+      matched.push({
+        signature: entryHit.signature,
+        secondarySignature:
+          exitHit.signature.signatureId !== entryHit.signature.signatureId
+            ? exitHit.signature
+            : undefined,
+        isBookendBracket: true,
+        entryCueRange: {
+          startTime: entryHit.startTime,
+          endTime: entryHit.endTime,
+        },
+        exitCueRange: {
+          startTime: exitHit.startTime,
+          endTime: exitHit.endTime,
+        },
+        startTime: entryHit.startTime,
+        endTime: exitHit.endTime,
+        confidence: avgConf,
+      });
+    }
+
+    if (onProgress) {
+      lastReportedChecked = checkedCount;
+      lastReportedMatched = matched.length;
+      onProgress({
+        checked: checkedCount,
+        total: Math.max(1, totalSigs),
+        matchedCount: matched.length,
+      });
+    }
+  }
+
+  // ===========================================================================
+  // PHASE 1B: Full-Ad Saved Signatures (Skips Any Span Already Bracketed Above)
+  // ===========================================================================
+  for (const sig of regularSignatures) {
     checkedCount++;
     try {
       const sigDur = Math.max(1.0, Math.min(totalDurationSec, sig.durationSec));

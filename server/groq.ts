@@ -717,15 +717,16 @@ Rules:
 1. Use the exact segment timestamps (start_offset_sec, end_offset_sec) relative to this ${clipDurationSec.toFixed(
     1
   )}s clip.
-2. Watch closely for mid-episode sponsor reads, topic pivots into product/service pitches, promo URLs/codes ("dot com", "use code"), and calls to action.
-3. Do NOT include spoken host transition segues like "we'll be right back after a quick break" or "welcome back to the show" inside the ad cut—only cut the actual sponsor pitch or commercial.
-4. If the clip is 100% genuine podcast conversation with no ads, return "ads": [].${
+2. MINIMUM 10-SECOND DURATION (IGNORE SHORT BANTER / JOKES / ROLEPLAY): Real podcast ads are at least 10 seconds long (typically 15–90 seconds). NEVER flag brief (< 10 second) jokes, casual brand mentions, or in-character RPG/story banter as an ad!
+3. Watch closely for genuine multi-sentence mid-episode sponsor reads (10+ seconds), topic pivots into product/service pitches, promo URLs/codes ("dot com", "use code"), and calls to action.
+4. Do NOT include spoken host transition segues like "we'll be right back after a quick break" or "welcome back to the show" inside the ad cut—only cut the actual sponsor pitch or commercial.
+5. If the clip is 100% genuine podcast conversation with no ads >= 10s, return "ads": [].${
     isOpeningClip
-      ? '\n5. Opening clip check: set start_offset_sec to 0.0 only if an ad actually begins right at the start of the clip.'
+      ? '\n6. Opening clip check: set start_offset_sec to 0.0 only if an ad actually begins right at the start of the clip.'
       : ''
   }${
     detectShowNameFromIntro
-      ? '\n6. Set "detected_show_name" to the official podcast show name if introduced by the hosts, or null if unclear.'
+      ? '\n7. Set "detected_show_name" to the official podcast show name if introduced by the hosts, or null if unclear.'
       : ''
   }
 
@@ -770,7 +771,7 @@ ${transcriptLines}`;
         .filter(
           (ad) =>
             ad.confidence >= 0.5 &&
-            ad.end_offset_sec > ad.start_offset_sec + 1.0
+            ad.end_offset_sec - ad.start_offset_sec >= 10.0
         )
     : [];
 
@@ -852,13 +853,15 @@ Return strict JSON matching:
 Rough scan flagged a candidate near ${approxStartInClip.toFixed(
     1
   )}s to ${approxEndInClip.toFixed(1)}s (${pass1Reason}).
-This zoomed clip includes ~10 seconds of context before and after the suspected ad break.
+This zoomed clip includes surrounding context before and after the suspected ad break.
 Rules:
-1. SPLIT BACK-TO-BACK SPOTS: If multiple distinct sponsors run back-to-back, return each distinct spot as its own item in "ads" with non-overlapping start_offset_sec..end_offset_sec and a clear "sponsor_or_spot_label".
-2. KEEP SPOKEN HOST SEGUES: Do NOT include spoken host transitions like "We'll be right back after a quick break" or "Welcome back to the show" inside start_offset_sec..end_offset_sec.
-3. ZERO CONVERSATION BLEED: Trim off all normal host/guest conversation.
-4. Provide exact 4-6 word quotes for "before_ad_words", "first_ad_words", "last_ad_words", and "after_ad_words".
-5. If this clip is 100% genuine podcast conversation with NO ad or CTA, return "ads": [].
+1. SPLIT BACK-TO-BACK SPOTS: If multiple distinct sponsors run back-to-back, return each distinct spot as its own item in "ads" with non-overlapping start_offset_sec..end_offset_sec and a clear "sponsor_or_spot_label". Never drop a second back-to-back ad!
+2. COMPLETE HOST-READ AD COVERAGE: Host-read ads often start with a 10–25s host setup, skit, or story hook before naming the sponsor brand, and continue with closing promo-code reminders after the first URL. Include the ENTIRE host-read ad from the first sentence of the ad setup/hook to the final word of the promo.
+3. EPISODE OPENING (0.0s) PRE-ROLL RULE: If this clip starts at 0:00 of the episode inside a pre-roll commercial or host-read sponsor ad, set start_offset_sec to 0.0.
+4. KEEP SPOKEN HOST SEGUES: Do NOT include brief transition sentences like "We'll be right back after a quick break" or "Welcome back to the show" inside start_offset_sec..end_offset_sec.
+5. ZERO CONVERSATION BLEED: Trim off genuine episode story/interview/gameplay dialogue.
+6. Provide exact 4-6 word quotes for "before_ad_words", "first_ad_words", "last_ad_words", and "after_ad_words".
+7. MINIMUM 10-SECOND AD FLOOR (NO SHORT BANTER): Every returned spot MUST be at least 10 seconds long (end_offset_sec - start_offset_sec >= 10.0). Never flag brief (< 10s) jokes, casual brand mentions, or in-character roleplay banter as an ad; if there is no real >= 10s ad or CTA, return "ads": [].
 
 TIMESTAMPED TRANSCRIPT:
 ${transcriptLines}`;
@@ -927,7 +930,8 @@ ${transcriptLines}`;
     })
     .filter(
       (ad) =>
-        ad.confidence >= 0.55 && ad.end_offset_sec > ad.start_offset_sec + 1.0
+        ad.confidence >= 0.55 &&
+        ad.end_offset_sec - ad.start_offset_sec >= 10.0
     )
     .sort((a, b) => a.start_offset_sec - b.start_offset_sec);
 }

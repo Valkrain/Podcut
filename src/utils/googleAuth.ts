@@ -318,6 +318,8 @@ export async function createFirestorePodcastJob(params: {
   inputType: 'url' | 'drive';
   sourceUrl: string;
   driveFileId?: string;
+  showName?: string;
+  artworkUrl?: string;
   episodeTitle: string;
   saveOriginalToDrive: boolean;
   stage?: string;
@@ -353,6 +355,12 @@ export async function createFirestorePodcastJob(params: {
   if (params.driveFileId) {
     docPayload.driveFileId = sanitizeString(params.driveFileId, 256);
   }
+  if (params.showName && params.showName.trim()) {
+    docPayload.showName = sanitizeString(params.showName.trim(), 300);
+  }
+  if (params.artworkUrl && params.artworkUrl.trim()) {
+    docPayload.artworkUrl = sanitizeString(params.artworkUrl.trim(), 1024);
+  }
 
   try {
     await setDoc(doc(db, 'jobs', validJobId), docPayload);
@@ -382,6 +390,8 @@ export async function updateFirestorePodcastJob(
   if (updates.stage) payload.stage = sanitizeString(updates.stage, 500);
   if (updates.showName !== undefined)
     payload.showName = sanitizeString(updates.showName, 300);
+  if (updates.artworkUrl !== undefined)
+    payload.artworkUrl = sanitizeString(updates.artworkUrl, 1024);
   if (updates.episodeTitle)
     payload.episodeTitle = sanitizeString(updates.episodeTitle, 300);
   if (updates.originalFileName !== undefined)
@@ -496,6 +506,7 @@ export async function updateFirestorePodcastJob(
       existingData.status === updates.status &&
       existingData.stage === updates.stage &&
       (existingData.cleanDriveFileId || '') === (updates.cleanDriveFileId || '') &&
+      (existingData.artworkUrl || '') === (updates.artworkUrl ?? existingData.artworkUrl ?? '') &&
       (existingData.adReviewPendingCount ?? 0) ===
         (updates.adReviewPendingCount ?? existingData.adReviewPendingCount ?? 0)
     ) {
@@ -907,6 +918,7 @@ export async function saveSourceRssFeedToFirestore(params: {
   feedUrl: string;
   showName: string;
   feedDescription?: string;
+  artworkUrl?: string;
   episodeCount?: number;
   processedEpisodeIds?: string[];
 }): Promise<string> {
@@ -984,6 +996,14 @@ export async function saveSourceRssFeedToFirestore(params: {
         : existingData?.feedDescription;
     if (desc !== undefined) {
       commonFields.feedDescription = sanitizeString(desc, 1000);
+    }
+
+    const art =
+      params.artworkUrl !== undefined
+        ? params.artworkUrl
+        : existingData?.artworkUrl;
+    if (art !== undefined && art.trim()) {
+      commonFields.artworkUrl = sanitizeString(art.trim(), 1024);
     }
 
     if (existingSnap.exists()) {

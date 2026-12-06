@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  BookendCueMode,
   CATEGORY_META,
   FinalAdReviewItem,
   PodcastPipelineJob,
@@ -132,6 +133,9 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
                 typeof it.saveAsSignature === 'boolean'
                   ? it.saveAsSignature
                   : it.source === 'ai',
+              learnBookendCues: false,
+              bookendCueMode: 'entry_and_exit',
+              bookendCueWindowSec: 3.0,
               manuallyNudged: false,
             }))
           : [];
@@ -407,6 +411,10 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
               cut: Boolean(it.selectedForCut),
               saveAsSignature:
                 Boolean(it.selectedForCut) && Boolean(it.saveAsSignature),
+              learnBookendCues:
+                Boolean(it.selectedForCut) && Boolean(it.learnBookendCues),
+              bookendCueMode: it.bookendCueMode || 'entry_and_exit',
+              bookendCueWindowSec: Number(it.bookendCueWindowSec) || 3.0,
               label: it.label,
               category: it.category,
               startSec: it.startSec,
@@ -506,9 +514,13 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
       (acc, it) => acc + Math.max(0, it.endSec - it.startSec),
       0
     );
-    const saveSigCount = cutItems.filter(
-      (it) => it.source === 'ai' && it.saveAsSignature
-    ).length;
+    const saveSigCount = cutItems.reduce((acc, it) => {
+      let c = it.source === 'ai' && it.saveAsSignature ? 1 : 0;
+      if (it.learnBookendCues) {
+        c += (it.bookendCueMode || 'entry_and_exit') === 'entry_and_exit' ? 2 : 1;
+      }
+      return acc + c;
+    }, 0);
     const stage1Count = items.filter((it) => it.source === 'signature').length;
     const stage2Count = items.filter((it) => it.source === 'ai').length;
     return {
@@ -1149,6 +1161,178 @@ export const Stage3AdReviewModal: React.FC<Stage3AdReviewModalProps> = ({
                           <RotateCcw className="w-3.5 h-3.5" />
                           <span>Reset Trim</span>
                         </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Bookend Audio Cues (Runs FIRST in Stage 1 to cut entire break between entry & exit tones) */}
+                  <div className="p-3 rounded-lg bg-[#230e40]/85 border border-[#532b88] space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label
+                        className={`inline-flex items-center gap-2 min-h-[38px] text-xs select-none ${
+                          !isCut
+                            ? 'text-purple-300/60 cursor-not-allowed'
+                            : 'text-amber-200 cursor-pointer font-semibold'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          disabled={!isCut}
+                          checked={Boolean(item.learnBookendCues) && isCut}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setItems((prev) =>
+                              prev.map((it) =>
+                                it.itemId === item.itemId
+                                  ? { ...it, learnBookendCues: checked }
+                                  : it
+                              )
+                            );
+                          }}
+                          className="w-4 h-4 accent-amber-500 rounded"
+                        />
+                        <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                        <span>
+                          Learn Entry &amp; Exit Bookend Cues from this
+                          break&apos;s start/end tones (runs FIRST in Stage 1 to
+                          cut the entire break between cues with 0 AI tokens)
+                        </span>
+                      </label>
+                    </div>
+
+                    {Boolean(item.learnBookendCues) && isCut && (
+                      <div className="pt-1 space-y-2.5 border-t border-[#532b88]/80">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div className="space-y-1">
+                            <label className="block text-[11px] font-mono text-purple-200/80">
+                              Bookend Cue Mode
+                            </label>
+                            <select
+                              value={item.bookendCueMode || 'entry_and_exit'}
+                              onChange={(e) => {
+                                const val = e.target.value as BookendCueMode;
+                                setItems((prev) =>
+                                  prev.map((it) =>
+                                    it.itemId === item.itemId
+                                      ? { ...it, bookendCueMode: val }
+                                      : it
+                                  )
+                                );
+                              }}
+                              className="w-full min-h-[40px] px-2.5 py-1.5 rounded-lg bg-[#17072b] border border-[#6b35b3] text-xs font-mono text-purple-100"
+                            >
+                              <option value="entry_and_exit">
+                                Both Entry + Exit Tones (Start &amp; End of
+                                Break)
+                              </option>
+                              <option value="shared_both">
+                                Shared Tone (Same Chime Plays on Both Ends)
+                              </option>
+                              <option value="entry_only">
+                                Entry Tone Only (Start of Break)
+                              </option>
+                              <option value="exit_only">
+                                Exit Tone Only (End of Break)
+                              </option>
+                            </select>
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="block text-[11px] font-mono text-purple-200/80">
+                              Tone Window Length
+                            </label>
+                            <select
+                              value={String(item.bookendCueWindowSec || 3.0)}
+                              onChange={(e) => {
+                                const val = Number(e.target.value) || 3.0;
+                                setItems((prev) =>
+                                  prev.map((it) =>
+                                    it.itemId === item.itemId
+                                      ? { ...it, bookendCueWindowSec: val }
+                                      : it
+                                  )
+                                );
+                              }}
+                              className="w-full min-h-[40px] px-2.5 py-1.5 rounded-lg bg-[#17072b] border border-[#6b35b3] text-xs font-mono text-purple-100"
+                            >
+                              <option value="2">First / Last 2.0s</option>
+                              <option value="2.5">First / Last 2.5s</option>
+                              <option value="3">
+                                First / Last 3.0s (Recommended)
+                              </option>
+                              <option value="4">First / Last 4.0s</option>
+                              <option value="5">First / Last 5.0s</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const win =
+                                Number(item.bookendCueWindowSec) || 3.0;
+                              playClipRange(
+                                `${item.itemId}:cue-entry`,
+                                item.startSec,
+                                Math.min(item.endSec, item.startSec + win),
+                                item.signedPreviewUrl
+                              );
+                            }}
+                            className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 border ${
+                              playingKey === `${item.itemId}:cue-entry`
+                                ? 'bg-amber-500 text-[#140526] border-amber-400'
+                                : 'bg-[#17072b] hover:bg-[#3b1b66] border-[#6b35b3] text-amber-200'
+                            }`}
+                          >
+                            <Volume2 className="w-3.5 h-3.5" />
+                            <span>
+                              {playingKey === `${item.itemId}:cue-entry`
+                                ? 'Stop Entry Tone'
+                                : `Hear Entry Tone (${formatTimecode(
+                                    item.startSec
+                                  )}–${formatTimecode(
+                                    Math.min(
+                                      item.endSec,
+                                      item.startSec +
+                                        (Number(item.bookendCueWindowSec) || 3.0)
+                                    )
+                                  )})`}
+                            </span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const win =
+                                Number(item.bookendCueWindowSec) || 3.0;
+                              playClipRange(
+                                `${item.itemId}:cue-exit`,
+                                Math.max(item.startSec, item.endSec - win),
+                                item.endSec,
+                                item.signedPreviewUrl
+                              );
+                            }}
+                            className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 border ${
+                              playingKey === `${item.itemId}:cue-exit`
+                                ? 'bg-emerald-500 text-[#140526] border-emerald-400'
+                                : 'bg-[#17072b] hover:bg-[#3b1b66] border-[#6b35b3] text-emerald-200'
+                            }`}
+                          >
+                            <Volume2 className="w-3.5 h-3.5" />
+                            <span>
+                              {playingKey === `${item.itemId}:cue-exit`
+                                ? 'Stop Exit Tone'
+                                : `Hear Exit Tone (${formatTimecode(
+                                    Math.max(
+                                      item.startSec,
+                                      item.endSec -
+                                        (Number(item.bookendCueWindowSec) || 3.0)
+                                    )
+                                  )}–${formatTimecode(item.endSec)})`}
+                            </span>
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>

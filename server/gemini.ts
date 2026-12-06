@@ -455,11 +455,12 @@ Rules:
 1. Return EVERY suspected ad or sponsor segment inside "ads" using timestamps relative to THIS ${clipDurationSec.toFixed(
     1
   )}s clip (start_offset_sec, end_offset_sec).
-2. MID-ROLL & HOST-READ VIGILANCE: Mid-episode ads often lack background music or appear suddenly mid-conversation—watch closely for topic pivots into product/service pitches, transition phrases ("we'll be right back", "quick break", "thanks to [Brand]"), promo URLs/codes ("go to ... dot com"), second-person calls to action ("try it today"), or abrupt mic/EQ/loudness shifts from dynamically inserted ads.
-3. Do NOT include long normal host/guest conversation if there is no ad, return "ads": [] when completely ad-free.
-4. If multiple separate ads run back-to-back in one ad break, either return each distinct ad or the tight commercial break span, keeping surrounding conversation minimal.${
+2. MINIMUM 10-SECOND DURATION (IGNORE SHORT BANTER / JOKES / ROLEPLAY): Every real ad or sponsor segment is at least 10 seconds long (typically 15–90 seconds). NEVER flag brief (< 10 second) jokes, casual brand name-drops, pop-culture references, or in-character RPG/story dialogue (such as character names, game items, dice rolls, or comedic tangents) as an ad!
+3. MID-ROLL & HOST-READ VIGILANCE: Mid-episode ads often lack background music or appear suddenly mid-conversation—watch closely for genuine multi-sentence product/service pitches (10+ seconds), transition phrases ("we'll be right back", "quick break", "thanks to [Brand]"), promo URLs/codes ("go to ... dot com"), second-person calls to action ("try it today"), or abrupt mic/EQ/loudness shifts from dynamically inserted ads.
+4. Do NOT include normal host/guest conversation if there is no ad; return "ads": [] when completely ad-free.
+5. If multiple separate ads run back-to-back in one ad break, either return each distinct ad (>= 10s each) or the full commercial break span, keeping surrounding conversation minimal.${
     isOpeningClip
-      ? '\n5. Opening clip check: set start_offset_sec to 0.0 only if an ad/commercial bumper actually starts at 0.0s.'
+      ? '\n6. Opening clip check: set start_offset_sec to 0.0 only if an ad/commercial bumper actually starts at 0.0s.'
       : ''
   }${introShowInstruction}`;
 
@@ -561,7 +562,7 @@ Rules:
             .filter(
               (ad) =>
                 ad.confidence >= 0.5 &&
-                ad.end_offset_sec > ad.start_offset_sec + 1.0
+                ad.end_offset_sec - ad.start_offset_sec >= 10.0
             );
 
           const rawDetectedShow =
@@ -707,20 +708,22 @@ export async function zoomBoundaryWithGeminiPass2(
 Rough scan flagged a candidate near ${approxStartInClip.toFixed(
     1
   )}s to ${approxEndInClip.toFixed(1)}s (${pass1Reason}).
-IMPORTANT: This zoomed clip includes ~10 seconds of surrounding context before and/or after the suspected ad break, so it likely contains BOTH normal podcast conversation AND one or more commercials.
+IMPORTANT: This zoomed clip includes surrounding context before and/or after the suspected ad break, so it may contain BOTH normal podcast conversation AND one or more commercials.
 Follow these strict editorial rules:
-1. SPLIT BACK-TO-BACK SPOTS: If multiple distinct commercials or sponsors run back-to-back inside this break (e.g., Sponsor A followed by Sponsor B, or a commercial bumper followed by a sponsor read), return EACH distinct spot as its own separate ordered item in "ads" with non-overlapping start_offset_sec..end_offset_sec and a clear "sponsor_or_spot_label" (e.g. "Squarespace", "BetterHelp", "Ad Break Music Bumper").
-2. STRIP COMMERCIAL AD BUMPERS, KEEP SPOKEN HOST SEGUES:
+1. SPLIT BACK-TO-BACK SPOTS: If multiple distinct commercials or sponsors run back-to-back inside this break (e.g., Sponsor A followed by Sponsor B, or a commercial bumper followed by a sponsor read), return EACH distinct spot as its own separate ordered item in "ads" with non-overlapping start_offset_sec..end_offset_sec and a clear "sponsor_or_spot_label" (e.g. "Squarespace", "BetterHelp", "Ad Break Music Bumper"). Never drop a second back-to-back ad!
+2. COMPLETE HOST-READ AD COVERAGE (DO NOT WAIT FOR BRAND NAME): Host-read ads frequently begin with a 10–25 second host setup, skit, personal anecdote, or problem-hook BEFORE the sponsor's brand name is first spoken, and often continue with extra talking points, promo-code reminders, or disclaimers after the first URL. Include the ENTIRE host-read ad from the very first sentence of the ad setup/hook to the very last word of the sponsor pitch — never start the cut 15–25s late just because the brand name wasn't mentioned in the opening hook!
+3. EPISODE OPENING (0.0s) PRE-ROLL RULE: When this clip starts at 0:00 of the episode and begins inside a pre-roll commercial or host-read sponsor ad, set start_offset_sec to 0.0 so no opening ad seconds are left behind at the start of the file.
+4. STRIP COMMERCIAL AD BUMPERS, KEEP SPOKEN HOST SEGUES:
    - DO INCLUDE commercial music bumpers, ad-break stingers, or network chime beds ("spot_type": "ad-bumper") inside "ads" so they get cleanly stripped.
-   - DO NOT INCLUDE spoken host dialogue segues like "We'll be right back after a quick break", "Let's take a quick pause for our sponsors", "Welcome back to the show", or "And we're back" inside start_offset_sec..end_offset_sec! Those spoken host transitions belong to the episode and MUST stay OUTSIDE the cut.
-3. ZERO CONVERSATION BLEED: Trim off all normal host/guest banter, laughter, topic sentences, and spoken segues. Never start a cut early into host speech or end a cut late into resuming host dialogue.
-4. QUOTE FLANKING ANCHORS FOR EVERY SPOT:
+   - DO NOT INCLUDE brief spoken host transition sentences like "We'll be right back after a quick break" or "Welcome back to the show" inside start_offset_sec..end_offset_sec.
+5. ZERO CONVERSATION BLEED: Trim off genuine episode story/interview/gameplay conversation outside the ad break.
+6. QUOTE FLANKING ANCHORS FOR EVERY SPOT:
    - "before_ad_words": last 4-6 words spoken right BEFORE this spot begins (or "[silence]" / "[start of clip]" / "[previous ad]").
    - "first_ad_words": exact first 4-6 words (or sound cue like "[upbeat ad jingle]") INSIDE this spot.
    - "last_ad_words": exact last 4-6 words (or sound cue) at the very end of this spot.
    - "after_ad_words": first 4-6 words spoken right AFTER this spot ends (or "[silence]" / "[end of clip]" / "[next ad]").
-5. Set "spot_type" to "spoken-ad" (normal sponsor read or dynamically inserted commercial), "ad-bumper" (short ad-break music stinger/chime), or "closing-cta" (subscribe/rate/Patreon outro).
-6. If this clip turns out to be 100% genuine podcast conversation/interview with NO ad, bumper, or CTA, return an empty "ads": [] array.`;
+7. Set "spot_type" to "spoken-ad" (normal sponsor read or dynamically inserted commercial), "ad-bumper" (ad-break music stinger/chime), or "closing-cta" (subscribe/rate/Patreon outro).
+8. MINIMUM 10-SECOND AD FLOOR (NO SHORT BANTER): Every returned spot MUST be at least 10 seconds long (end_offset_sec - start_offset_sec >= 10.0). Never flag brief (< 10s) jokes, casual brand mentions, or in-character roleplay/gameplay banter as an ad. If this clip turns out to be podcast conversation, jokes, or banter with NO real >= 10s ad or CTA, return an empty "ads": [] array.`;
 
   const zoomSchema = {
     type: Type.OBJECT,
@@ -866,7 +869,7 @@ Follow these strict editorial rules:
             .filter(
               (ad) =>
                 ad.confidence >= 0.55 &&
-                ad.end_offset_sec > ad.start_offset_sec + 1.0
+                ad.end_offset_sec - ad.start_offset_sec >= 10.0
             )
             .sort((a, b) => a.start_offset_sec - b.start_offset_sec);
         }
@@ -994,19 +997,22 @@ The audio window has been cut at real acoustic pauses into ${
     slices.length
   } short, sequential clips: CLIP 1 through CLIP ${slices.length}.
 Listen to EVERY clip in order and classify EACH clip strictly as ONE of:
-- "conversation": Normal host/guest podcast dialogue, banter, laughter, OR spoken host transition segues like "We'll be right back after a quick break", "Let's pause for a word from our sponsors", "Welcome back to the show", or "And we're back". Spoken host segues MUST be "conversation"!
-- "ad": Commercial advertisement, sponsor read, promo code/URL, network ad, commercial ad-break music bumper/stinger, or closing CTA belonging to "${
-    sponsorLabel || 'this commercial spot'
-  }".
+- "conversation": Genuine episode narrative/interview/gameplay dialogue OR a brief spoken transition sentence right outside the break like "We'll be right back after a quick break" or "Welcome back to the show".
+- "ad": Commercial advertisement, host-read sponsor pitch (INCLUDING the host's 10–25s opening ad anecdote, skit, or problem-setup sentences before "${
+    sponsorLabel || 'the sponsor'
+  }" is named by brand, as well as closing promo-code/URL/disclaimer sentences), commercial ad-break music bumper/stinger, or closing CTA.
 - "other-ad": A clearly separate, different sponsor/commercial running back-to-back next to this spot.
 - "silence": Pure silence or quiet room tone with no speech or commercial music.
-- "mixed": ONLY when THIS SINGLE CLIP literally contains BOTH podcast conversation/host-segue AND commercial ad/bumper inside the SAME clip!
+- "mixed": ONLY when THIS SINGLE CLIP literally contains BOTH genuine episode conversation AND commercial ad/bumper inside the SAME clip!
 
-CRITICAL CONVERSATION-SAFETY RULES:
-1. NEVER classify host/guest dialogue or a spoken host segue as "ad". If even 1-2 words of host conversation appear in a clip alongside an ad, you MUST label that clip "mixed", NOT "ad".
-2. Commercial ad-break music bumpers/stingers with NO host conversation MUST be labeled "ad".
-3. Transcribe the exact spoken words (or sound cue like "[ad music bumper]" / "[silence]") in "transcript" for every clip.
-4. Set "is_host_segue": true if the clip contains a spoken host transition like "we'll be right back" or "welcome back".${adjacentHint}`;
+CRITICAL RULES:
+1. HOST-READ AD ANECDOTES ARE "ad": In host-read ads, the podcast hosts speak in their normal voices and often spend 10–25 seconds setting up a scenario or joke before saying "${
+    sponsorLabel || 'the brand name'
+  }". Those host-spoken ad setup/pitch clips MUST be labeled "ad", NOT "conversation"!
+2. NEVER classify genuine episode story/interview/gameplay dialogue as "ad". If genuine episode dialogue appears in a clip alongside an ad, label that clip "mixed".
+3. Commercial ad-break music bumpers/stingers with NO episode conversation MUST be labeled "ad".
+4. Transcribe the exact spoken words (or sound cue like "[ad music bumper]" / "[silence]") in "transcript" for every clip.
+5. Set "is_host_segue": true only if the clip is a brief transition sentence like "we'll be right back" or "welcome back".${adjacentHint}`;
 
   const parts: Array<
     { text: string } | { inlineData: { mimeType: string; data: string } }

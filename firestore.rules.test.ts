@@ -142,5 +142,16 @@ export const DIRTY_DOZEN_TESTS: DirtyDozenTestCase[] = [
     },
     expectedResult: 'PERMISSION_DENIED',
   },
+  {
+    id: 15,
+    name: 'Oversized artworkUrl (>1024 chars) on /jobs/job-1',
+    auth: { uid: 'u1', email_verified: true },
+    operation: 'update',
+    path: '/jobs/job-1',
+    payload: {
+      artworkUrl: 'https://example.com/' + 'a'.repeat(1100),
+    },
+    expectedResult: 'PERMISSION_DENIED',
+  },
 ];
 

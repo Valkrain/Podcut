@@ -37,6 +37,7 @@ export interface ServerPipelineJobState {
   progress?: JobLiveProgress;
   showName?: string;
   networkName?: string;
+  artworkUrl?: string;
   hasCustomShowName?: boolean;
   episodeTitle: string;
   hasCustomEpisodeTitle?: boolean;
@@ -147,6 +148,9 @@ export interface PendingJobContext {
   driveHierarchyCreated?: boolean;
   showNameNeedsIntroFallback?: boolean;
   networkName?: string;
+  artworkUrl?: string;
+  coverJpgPath?: string;
+  sourceAudioPath?: string;
   verifiedAdSegments: VerifiedAdSegment[];
   candidateClipsCount: number;
   candidateDurationSec: number;

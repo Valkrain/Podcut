@@ -57,6 +57,12 @@
           "minLength": 0,
           "maxLength": 300
         },
+        "artworkUrl": {
+          "type": "string",
+          "description": "Canonical podcast show artwork URL for cohesive show branding and MP3 cover art.",
+          "minLength": 0,
+          "maxLength": 1024
+        },
         "episodeTitle": {
           "type": "string",
           "description": "Episode title discovered by the URL resolver or Drive metadata.",
@@ -652,6 +658,12 @@
           "description": "Optional summary/description from the RSS channel.",
           "minLength": 0,
           "maxLength": 1000
+        },
+        "artworkUrl": {
+          "type": "string",
+          "description": "Canonical podcast show artwork URL extracted from the RSS feed or directory.",
+          "minLength": 0,
+          "maxLength": 1024
         },
         "episodeCount": {
           "type": "number",

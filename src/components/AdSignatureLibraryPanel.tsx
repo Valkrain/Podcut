@@ -17,7 +17,12 @@ import {
   Trash2,
   Volume2,
 } from 'lucide-react';
-import { AdSignature, AiModelMode, CATEGORY_META } from '../types/podcast';
+import {
+  AdSignature,
+  AiModelMode,
+  CATEGORY_META,
+  getBookendRoleFromLabel,
+} from '../types/podcast';
 import {
   auth,
   deleteAdSignatureFromFirestore,
@@ -32,6 +37,7 @@ import {
   getSignatureClipBlob,
   saveSignatureClipBlob,
 } from '../utils/signatureClipStore';
+import { ShowArtworkThumb } from './ShowArtworkThumb';
 import { SignatureAuditModal } from './SignatureAuditModal';
 
 interface AdSignatureLibraryPanelProps {
@@ -78,6 +84,27 @@ export const AdSignatureLibraryPanel: React.FC<
     message: string;
   } | null>(null);
 
+  // Built-in isolated audio cues state
+  const [builtInCues, setBuiltInCues] = useState<
+    Array<{
+      signatureId: string;
+      showName: string;
+      label: string;
+      category: 'mid-roll-ad';
+      durationSec: number;
+      fingerprintHash: string;
+      headFingerprint: string;
+      tailFingerprint: string;
+      fullFingerprint: string;
+      sourceType: 'manual-ui';
+    }>
+  >([]);
+  const [isInstallingBuiltIns, setIsInstallingBuiltIns] =
+    useState<boolean>(false);
+  const [hasLoadedFirestoreSigs, setHasLoadedFirestoreSigs] =
+    useState<boolean>(false);
+  const autoSeedAttemptedUidRef = useRef<string | null>(null);
+
   useEffect(() => {
     const unsubAuth = onAuthStateChanged(auth, (u) => {
       setUser(u);
@@ -86,17 +113,144 @@ export const AdSignatureLibraryPanel: React.FC<
   }, []);
 
   useEffect(() => {
+    let active = true;
+    fetch('/api/signatures/built-in-cues')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (active && data && Array.isArray(data.cues)) {
+          setBuiltInCues(data.cues);
+        }
+      })
+      .catch(() => {
+        // ignore fetch errors
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!user?.uid) {
       setSignatures([]);
+      setHasLoadedFirestoreSigs(false);
       return;
     }
+    setHasLoadedFirestoreSigs(false);
     const unsubSigs = subscribeToUserAdSignatures(user.uid, (list) => {
       setSignatures(list);
+      setHasLoadedFirestoreSigs(true);
     });
     return () => {
       unsubSigs();
     };
   }, [user?.uid]);
+
+  // One-time auto-seed of pre-isolated built-in cues into Firestore per user
+  useEffect(() => {
+    if (!user?.uid || !hasLoadedFirestoreSigs || builtInCues.length === 0) return;
+    if (autoSeedAttemptedUidRef.current === user.uid) return;
+
+    const storageKey = `podcut_builtin_cues_v1_${user.uid}`;
+    try {
+      if (window.localStorage.getItem(storageKey) === 'seeded') {
+        autoSeedAttemptedUidRef.current = user.uid;
+        return;
+      }
+    } catch {
+      // continue if localStorage unavailable
+    }
+
+    autoSeedAttemptedUidRef.current = user.uid;
+    const existingIds = new Set(signatures.map((s) => s.signatureId));
+    const missing = builtInCues.filter((c) => !existingIds.has(c.signatureId));
+    if (missing.length === 0) {
+      try {
+        window.localStorage.setItem(storageKey, 'seeded');
+      } catch {
+        // ignore
+      }
+      return;
+    }
+
+    void (async () => {
+      try {
+        for (const cue of missing) {
+          await saveAdSignatureToFirestore({
+            showName: cue.showName,
+            label: cue.label,
+            category: cue.category,
+            durationSec: cue.durationSec,
+            fingerprintHash: cue.fingerprintHash,
+            headFingerprint: cue.headFingerprint,
+            tailFingerprint: cue.tailFingerprint,
+            fullFingerprint: cue.fullFingerprint,
+            sourceType: 'manual-ui',
+          });
+        }
+        try {
+          window.localStorage.setItem(storageKey, 'seeded');
+        } catch {
+          // ignore
+        }
+      } catch {
+        // user can manually install via button if network fails
+      }
+    })();
+  }, [user?.uid, hasLoadedFirestoreSigs, builtInCues, signatures]);
+
+  const missingBuiltInCues = useMemo(() => {
+    if (builtInCues.length === 0) return [];
+    const existingIds = new Set(signatures.map((s) => s.signatureId));
+    const existingHashes = new Set(signatures.map((s) => s.fingerprintHash));
+    return builtInCues.filter(
+      (c) =>
+        !existingIds.has(c.signatureId) &&
+        !existingHashes.has(c.fingerprintHash)
+    );
+  }, [builtInCues, signatures]);
+
+  const handleInstallBuiltInCues = async () => {
+    if (!user?.uid || missingBuiltInCues.length === 0) return;
+    setIsInstallingBuiltIns(true);
+    setErrorBanner(null);
+    setFeedbackBanner(null);
+    try {
+      let savedCount = 0;
+      for (const cue of missingBuiltInCues) {
+        await saveAdSignatureToFirestore({
+          showName: cue.showName,
+          label: cue.label,
+          category: cue.category,
+          durationSec: cue.durationSec,
+          fingerprintHash: cue.fingerprintHash,
+          headFingerprint: cue.headFingerprint,
+          tailFingerprint: cue.tailFingerprint,
+          fullFingerprint: cue.fullFingerprint,
+          sourceType: 'manual-ui',
+        });
+        savedCount++;
+      }
+      try {
+        window.localStorage.setItem(
+          `podcut_builtin_cues_v1_${user.uid}`,
+          'seeded'
+        );
+      } catch {
+        // ignore
+      }
+      setFeedbackBanner(
+        `Saved ${savedCount} isolated Dungeons and Daddies Bookend Audio Cue(s) to Firestore. Stage 1 now detects them first for 0 AI tokens.`
+      );
+    } catch (err: unknown) {
+      setErrorBanner(
+        err instanceof Error
+          ? err.message
+          : 'Failed to save built-in bookend audio cues.'
+      );
+    } finally {
+      setIsInstallingBuiltIns(false);
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -193,7 +347,26 @@ export const AdSignatureLibraryPanel: React.FC<
         return;
       }
 
-      // 2. Stream isolated _ad_clip.wav from user's Google Drive /Ad Signatures folder
+      // 2. Check if this is an isolated built-in audio cue served directly by the server
+      const builtInRes = await fetch(
+        `/api/signatures/built-in-cues/${encodeURIComponent(
+          sig.signatureId
+        )}/audio`
+      );
+      if (builtInRes.ok) {
+        const builtInBlob = await builtInRes.blob();
+        if (builtInBlob && builtInBlob.size >= 64) {
+          await saveSignatureClipBlob(sig.signatureId, builtInBlob);
+          await playClipBlobForSignature(
+            sig,
+            builtInBlob,
+            'Built-In Isolated Sting WAV'
+          );
+          return;
+        }
+      }
+
+      // 3. Stream isolated _ad_clip.wav from user's Google Drive /Ad Signatures folder
       let token = getCachedAccessToken();
       if (!token) {
         const res = await googleSignIn();
@@ -614,6 +787,28 @@ export const AdSignatureLibraryPanel: React.FC<
             </button>
           ) : (
             <>
+              {missingBuiltInCues.length > 0 && (
+                <button
+                  onClick={handleInstallBuiltInCues}
+                  disabled={isInstallingBuiltIns}
+                  className="min-h-[44px] px-3.5 py-2.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-xs font-semibold text-emerald-300 flex items-center gap-2 transition-colors"
+                >
+                  {isInstallingBuiltIns ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Saving Bookend Cues...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Fingerprint className="w-3.5 h-3.5" />
+                      <span>
+                        Save Built-In Daddies Cues ({missingBuiltInCues.length})
+                      </span>
+                    </>
+                  )}
+                </button>
+              )}
+
               {signatures.length > 0 && (
                 <>
                   <button
@@ -845,59 +1040,72 @@ export const AdSignatureLibraryPanel: React.FC<
                   }`}
                 >
                   <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-                    <div className="space-y-1.5 flex-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          className={`font-mono font-semibold ${catMeta.textClass}`}
-                        >
-                          {catMeta.shortLabel}
-                        </span>
-                        <span className="text-purple-300/45">·</span>
-                        <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-amber-400">
-                          Show: {sig.showName}
-                        </span>
-                        {sig.networkName && (
-                          <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-purple-200/90">
-                            Network: {sig.networkName}
-                          </span>
-                        )}
-                        <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-purple-200/75">
-                          {sig.sourceType === 'manual-ui'
-                            ? 'Manual Signature'
-                            : 'Learned Ad'}
-                        </span>
-                        {sig.driveSignatureFileLink && (
-                          <a
-                            href={sig.driveSignatureFileLink}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 font-mono text-amber-300 inline-flex items-center gap-1"
+                    <div className="flex items-start gap-3 flex-1 min-w-0">
+                      <ShowArtworkThumb showName={sig.showName} size="sm" />
+                      <div className="space-y-1.5 flex-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span
+                            className={`font-mono font-semibold ${catMeta.textClass}`}
                           >
-                            <span>Drive /Ad Signatures</span>
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
-                        )}
-                      </div>
+                            {catMeta.shortLabel}
+                          </span>
+                          <span className="text-purple-300/45">·</span>
+                          <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-amber-400">
+                            Show: {sig.showName}
+                          </span>
+                          {sig.networkName && (
+                            <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-purple-200/90">
+                              Network: {sig.networkName}
+                            </span>
+                          )}
+                          {getBookendRoleFromLabel(sig.label) ? (
+                            <span className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-400/50 font-mono text-amber-200 font-semibold">
+                              {getBookendRoleFromLabel(sig.label) === 'entry'
+                                ? 'Bookend Entry Cue · Runs 1st in Stage 1'
+                                : getBookendRoleFromLabel(sig.label) === 'exit'
+                                ? 'Bookend Exit Cue · Runs 1st in Stage 1'
+                                : 'Bookend Shared Cue · Runs 1st in Stage 1'}
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded bg-[#230e40] border border-[#532b88] font-mono text-purple-200/75">
+                              {sig.sourceType === 'manual-ui'
+                                ? 'Manual Signature'
+                                : 'Learned Ad'}
+                            </span>
+                          )}
+                          {sig.driveSignatureFileLink && (
+                            <a
+                              href={sig.driveSignatureFileLink}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 font-mono text-amber-300 inline-flex items-center gap-1"
+                            >
+                              <span>Drive /Ad Signatures</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                        </div>
 
-                      <div className="font-display text-sm font-bold text-purple-50 truncate">
-                        {sig.label}
-                      </div>
+                        <div className="font-display text-sm font-bold text-purple-50 truncate">
+                          {sig.label}
+                        </div>
 
-                      <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-purple-200/75 tabular-nums">
-                        <span>
-                          Duration:{' '}
-                          <strong className="text-purple-100">
-                            {sig.durationSec.toFixed(1)}s (
-                            {formatTimecode(sig.durationSec, false)})
-                          </strong>
-                        </span>
-                        <span>·</span>
-                        <span>
-                          Hash:{' '}
-                          <code className="text-purple-200">
-                            {sig.fingerprintHash}
-                          </code>
-                        </span>
+                        <div className="flex flex-wrap items-center gap-3 font-mono text-[11px] text-purple-200/75 tabular-nums">
+                          <span>
+                            Duration:{' '}
+                            <strong className="text-purple-100">
+                              {sig.durationSec.toFixed(1)}s (
+                              {formatTimecode(sig.durationSec, false)})
+                            </strong>
+                          </span>
+                          <span>·</span>
+                          <span>
+                            Hash:{' '}
+                            <code className="text-purple-200">
+                              {sig.fingerprintHash}
+                            </code>
+                          </span>
+                        </div>
                       </div>
                     </div>
 

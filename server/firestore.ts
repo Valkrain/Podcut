@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { BUILT_IN_BOOKEND_CUES } from './builtInCues/builtInBookendCues.ts';
 import type { ServerAdSignature, ServerPipelineJobState } from './types.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -119,6 +120,9 @@ export async function syncJobToFirestoreRest(
     }
     if (job.showName !== undefined) {
       fields.showName = { stringValue: job.showName.slice(0, 300) };
+    }
+    if (job.artworkUrl !== undefined) {
+      fields.artworkUrl = { stringValue: job.artworkUrl.slice(0, 1024) };
     }
     if (job.originalFileName !== undefined) {
       fields.originalFileName = {
@@ -279,15 +283,65 @@ const cachedUserSignaturesMap = new Map<
   { signatures: ServerAdSignature[]; updatedAtMs: number }
 >();
 
+const dismissedBuiltInIdsByOwner = new Map<string, Set<string>>();
+
+function normalizeShowMatchKey(name: string): string {
+  return String(name || '')
+    .toLowerCase()
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function mergeBuiltInCuesForShow(
+  signatures: ServerAdSignature[],
+  currentShowName: string,
+  ownerId: string
+): ServerAdSignature[] {
+  const normCurrentShow = normalizeShowMatchKey(currentShowName);
+  if (!normCurrentShow) return signatures;
+
+  const existingIds = new Set(signatures.map((s) => s.signatureId));
+  const existingHashes = new Set(
+    signatures.map((s) => s.fingerprintHash).filter(Boolean)
+  );
+  const dismissed = dismissedBuiltInIdsByOwner.get(ownerId);
+
+  const additions: ServerAdSignature[] = [];
+  for (const cue of BUILT_IN_BOOKEND_CUES) {
+    const normCueShow = normalizeShowMatchKey(cue.showName);
+    if (!normCueShow || normCurrentShow !== normCueShow) continue;
+    if (dismissed?.has(cue.signatureId)) continue;
+    if (
+      existingIds.has(cue.signatureId) ||
+      existingHashes.has(cue.fingerprintHash)
+    ) {
+      continue;
+    }
+    additions.push({
+      ...cue,
+      ownerId: ownerId || cue.ownerId,
+      showName: currentShowName.trim() || cue.showName,
+    });
+  }
+
+  return additions.length > 0 ? [...signatures, ...additions] : signatures;
+}
+
 function getCachedPrioritizedSignatures(
   ownerId: string,
   currentShowName: string,
   currentNetworkName = ''
 ): ServerAdSignature[] {
   const cached = cachedUserSignaturesMap.get(ownerId);
-  if (!cached || cached.signatures.length === 0) return [];
+  const merged = mergeBuiltInCuesForShow(
+    cached?.signatures || [],
+    currentShowName,
+    ownerId
+  );
+  if (merged.length === 0) return [];
   return prioritizeAdSignaturesByTier(
-    cached.signatures,
+    merged,
     currentShowName,
     currentNetworkName
   ).ordered;
@@ -375,9 +429,14 @@ export function prioritizeAdSignaturesByTier(
     return 1;
   };
 
+  const isBookendLabel = (lbl?: string): number =>
+    /^\[BOOKEND_(?:ENTRY|EXIT|BOTH)\]/i.test(String(lbl || '').trim()) ? 1 : 0;
+
   enriched.sort((a, b) => {
     const rankDiff = tierRank(b.matchTier) - tierRank(a.matchTier);
     if (rankDiff !== 0) return rankDiff;
+    const bookendDiff = isBookendLabel(b.label) - isBookendLabel(a.label);
+    if (bookendDiff !== 0) return bookendDiff;
     const hitDiff = (b.hitCount || 0) - (a.hitCount || 0);
     if (hitDiff !== 0) return hitDiff;
     return a.signatureId.localeCompare(b.signatureId);
@@ -508,8 +567,14 @@ export async function fetchUserAdSignaturesRest(
       updatedAtMs: Date.now(),
     });
 
-    return prioritizeAdSignaturesByTier(
+    const mergedWithBuiltIns = mergeBuiltInCuesForShow(
       parsed,
+      currentShowName,
+      ownerId
+    );
+
+    return prioritizeAdSignaturesByTier(
+      mergedWithBuiltIns,
       currentShowName,
       currentNetworkName
     ).ordered;
@@ -849,6 +914,13 @@ export async function deleteAdSignatureRest(
       headers: { Authorization: `Bearer ${firebaseIdToken}` },
     });
     if (res.ok) {
+      let dismissed = dismissedBuiltInIdsByOwner.get(ownerId);
+      if (!dismissed) {
+        dismissed = new Set<string>();
+        dismissedBuiltInIdsByOwner.set(ownerId, dismissed);
+      }
+      dismissed.add(cleanId);
+
       const existingCache = cachedUserSignaturesMap.get(ownerId);
       if (existingCache) {
         cachedUserSignaturesMap.set(ownerId, {

@@ -9,7 +9,7 @@
 ## 2. Collection-by-Collection Access Rules
 ### `/jobs/{jobId}`
 - **Read (`get`, `list`)**: Allowed only for authenticated users where `resource.data.ownerId == request.auth.uid`.
-- **Create (`create`)**: Allowed only for authenticated users where `request.resource.data.ownerId == request.auth.uid`, `request.resource.data.jobId == jobId`, all required fields exist, no undocumented keys exist (`hasOnly`), and `createdAt == request.time`, `updatedAt == request.time`.
+- **Create (`create`)**: Allowed only for authenticated users where `request.resource.data.ownerId == request.auth.uid`, `request.resource.data.jobId == jobId`, all required fields exist, no undocumented keys exist (`hasOnly`), and `createdAt == request.time`, `updatedAt == request.time`. Optional `artworkUrl` is bounded to `<= 1024` chars.
 - **Update (`update`)**: Allowed only for the owner (`resource.data.ownerId == request.auth.uid`). Immutable fields (`jobId`, `ownerId`, `inputType`, `createdAt`) cannot be modified. `updatedAt` must equal `request.time`.
 - **Delete (`delete`)**: Allowed only for the owner (`resource.data.ownerId == request.auth.uid`).
 
@@ -23,6 +23,12 @@
 - **Read (`get`, `list`)**: Allowed only for authenticated users where `request.auth.uid == uid` and `resource.data.ownerId == request.auth.uid`.
 - **Create (`create`)**: Allowed only when `request.auth.uid == uid`, `isValidId(uid)`, `isValidId(feedId)`, `isValidCustomRssFeed(incoming(), uid)`, `incoming().feedId == feedId`, and `createdAt == request.time`, `updatedAt == request.time`.
 - **Update (`update`)**: Allowed only when `request.auth.uid == uid`, `existing().ownerId == request.auth.uid`, immutable identity fields (`feedId`, `ownerId`, `createdAt`) are unchanged, `updatedAt == request.time`, and `affectedKeys().hasOnly(['title', 'description', 'author', 'category', 'language', 'artworkUrl', 'folderId', 'folderName', 'selectionMode', 'fileIds', 'episodeCount', 'rssFileName', 'driveFileId', 'driveFileLink', 'driveDirectDownloadUrl', 'updatedAt'])`.
+- **Delete (`delete`)**: Allowed only for the owner (`resource.data.ownerId == request.auth.uid`).
+
+### `/users/{uid}/saved_source_feeds/{sourceFeedId}`
+- **Read (`get`, `list`)**: Allowed only for authenticated users where `request.auth.uid == uid` and `resource.data.ownerId == request.auth.uid`.
+- **Create (`create`)**: Allowed only when `request.auth.uid == uid`, `isValidId(uid)`, `isValidId(sourceFeedId)`, `isValidSavedSourceFeed(incoming(), uid)`, and `lastBrowsedAt == request.time`, `createdAt == request.time`, `updatedAt == request.time`. Optional `artworkUrl` is bounded to `<= 1024` chars.
+- **Update (`update`)**: Allowed only when `request.auth.uid == uid`, `existing().ownerId == request.auth.uid`, immutable identity fields (`sourceFeedId`, `ownerId`, `createdAt`) are unchanged, `updatedAt == request.time`, and `affectedKeys().hasOnly(['feedUrl', 'showName', 'feedDescription', 'artworkUrl', 'episodeCount', 'processedEpisodeIds', 'lastBrowsedAt', 'updatedAt'])`.
 - **Delete (`delete`)**: Allowed only when `request.auth.uid == uid` and `existing().ownerId == request.auth.uid`.
 
 ### `/users/{uid}/show_profiles/{showSlug}`

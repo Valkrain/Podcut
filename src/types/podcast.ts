@@ -5,6 +5,22 @@ export type SegmentCategory =
   | 'intro-music'
   | 'outro-music';
 
+export type BookendCueMode =
+  | 'entry_and_exit'
+  | 'shared_both'
+  | 'entry_only'
+  | 'exit_only';
+
+export function getBookendRoleFromLabel(
+  label?: string | null
+): 'entry' | 'exit' | 'both' | null {
+  const raw = String(label || '').trim();
+  if (/^\[BOOKEND_ENTRY\]/i.test(raw)) return 'entry';
+  if (/^\[BOOKEND_EXIT\]/i.test(raw)) return 'exit';
+  if (/^\[BOOKEND_BOTH\]/i.test(raw)) return 'both';
+  return null;
+}
+
 export interface FinalAdReviewItem {
   itemId: string;
   source: 'signature' | 'ai';
@@ -23,6 +39,9 @@ export interface FinalAdReviewItem {
   signedPreviewUrl: string;
   selectedForCut?: boolean;
   saveAsSignature?: boolean;
+  learnBookendCues?: boolean;
+  bookendCueMode?: BookendCueMode;
+  bookendCueWindowSec?: number;
   beforeAdWords?: string;
   firstAdWords?: string;
   lastAdWords?: string;
@@ -92,6 +111,7 @@ export interface PodcastPipelineJob {
   stage: string;
   progress?: JobLiveProgress;
   showName?: string;
+  artworkUrl?: string;
   episodeTitle: string;
   originalFileName?: string;
   saveOriginalToDrive: boolean;
@@ -292,6 +312,7 @@ export interface InspectedRssFeedResult {
   feedUrl: string;
   showName: string;
   feedDescription?: string;
+  artworkUrl?: string;
   totalItemCount: number;
   episodes: RssFeedEpisodeCandidate[];
 }
@@ -302,6 +323,7 @@ export interface SavedSourceFeed {
   feedUrl: string;
   showName: string;
   feedDescription?: string;
+  artworkUrl?: string;
   episodeCount: number;
   processedEpisodeIds?: string[];
   lastBrowsedAt?: unknown;

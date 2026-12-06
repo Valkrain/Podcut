@@ -26,6 +26,7 @@ import {
 } from '../types/podcast';
 import { saveCustomRssFeedToFirestore } from '../utils/googleAuth';
 import { buildOpmlXml, triggerOpmlDownload } from '../utils/opmlExport';
+import { ShowArtworkThumb } from './ShowArtworkThumb';
 
 interface RssExportModalProps {
   isOpen: boolean;
@@ -443,6 +444,9 @@ export const RssExportModal: React.FC<RssExportModalProps> = ({
 
       const result = data as RssExportResult;
       setExportResult(result);
+      if (result.artworkUrl && !artworkUrl.trim()) {
+        setArtworkUrl(result.artworkUrl);
+      }
 
       // Persist feed configuration in Firestore
       try {
@@ -765,15 +769,23 @@ export const RssExportModal: React.FC<RssExportModalProps> = ({
                 </div>
                 <div className="space-y-1 col-span-2">
                   <label className="text-[11px] font-mono text-purple-200/75 block">
-                    Cover Art URL (optional · auto-detects folder image)
+                    Cover Art URL (optional · auto-detects cover.jpg or directory art)
                   </label>
-                  <input
-                    type="url"
-                    value={artworkUrl}
-                    onChange={(e) => setArtworkUrl(e.target.value)}
-                    placeholder="https://... or leave blank to auto-detect cover.jpg"
-                    className="w-full px-2.5 py-1.5 rounded-lg bg-[#230e40] border border-[#532b88] text-xs text-purple-50 focus:outline-none focus:border-amber-500/60"
-                  />
+                  <div className="flex items-center gap-2">
+                    <ShowArtworkThumb
+                      showName={feedTitle || activeFolder?.name}
+                      explicitUrl={artworkUrl}
+                      size="sm"
+                      fallbackKind="rss"
+                    />
+                    <input
+                      type="url"
+                      value={artworkUrl}
+                      onChange={(e) => setArtworkUrl(e.target.value)}
+                      placeholder="https://... or leave blank for auto show cover"
+                      className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#230e40] border border-[#532b88] text-xs text-purple-50 focus:outline-none focus:border-amber-500/60"
+                    />
+                  </div>
                 </div>
               </div>
             </div>

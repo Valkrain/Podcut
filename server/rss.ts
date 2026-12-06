@@ -1,4 +1,5 @@
 import type { Express } from 'express';
+import { lookupShowArtworkUrlFromItunes } from './artwork.ts';
 import {
   getOrCreateDriveOutputFolder,
   sanitizeDriveEntryName,
@@ -222,7 +223,7 @@ export async function autoUpdateSavedRssFeedsAfterCut(
     );
     const feedCategory = String(f.category?.stringValue || 'Technology');
     const feedLanguage = String(f.language?.stringValue || 'en-us');
-    const artworkUrl = String(f.artworkUrl?.stringValue || '');
+    let artworkUrl = String(f.artworkUrl?.stringValue || '').trim();
     const rssFileName = String(
       f.rssFileName?.stringValue || 'custom_podcast_rss_feed.xml'
     );
@@ -289,6 +290,34 @@ export async function autoUpdateSavedRssFeedsAfterCut(
             new Date(b.modifiedTime).getTime() -
             new Date(a.modifiedTime).getTime()
         );
+
+      if (!artworkUrl) {
+        const imageExts = /\.(jpg|jpeg|png|webp)$/i;
+        const coverImage =
+          rawFiles.find(
+            (rf) =>
+              imageExts.test(rf.name || '') &&
+              /(cover|artwork|folder|logo|thumb)/i.test(rf.name || '')
+          ) || rawFiles.find((rf) => imageExts.test(rf.name || ''));
+        if (ctx.artworkUrl || ctx.job.artworkUrl) {
+          artworkUrl = String(ctx.artworkUrl || ctx.job.artworkUrl || '').trim();
+        } else if (coverImage?.id) {
+          await tryGrantDriveAnyoneReadPermission(
+            ctx.accessToken,
+            coverImage.id
+          );
+          artworkUrl = `https://drive.usercontent.google.com/download?id=${encodeURIComponent(
+            coverImage.id
+          )}&export=view`;
+        } else {
+          const itunesFallback = await lookupShowArtworkUrlFromItunes(
+            feedTitle || folderName
+          );
+          if (itunesFallback) {
+            artworkUrl = itunesFallback;
+          }
+        }
+      }
     } else {
       continue;
     }
@@ -380,7 +409,11 @@ export async function autoUpdateSavedRssFeedsAfterCut(
       },
     };
     if (f.createdAt) nextFields.createdAt = f.createdAt;
-    if (f.artworkUrl) nextFields.artworkUrl = f.artworkUrl;
+    if (artworkUrl) {
+      nextFields.artworkUrl = { stringValue: artworkUrl.slice(0, 1024) };
+    } else if (f.artworkUrl) {
+      nextFields.artworkUrl = f.artworkUrl;
+    }
     if (f.fileIds) nextFields.fileIds = f.fileIds;
 
     const commitRes = await fetch(
@@ -733,6 +766,14 @@ export function registerRssRoutes(app: Express): void {
       }
 
       const feedTitle = String(title || '').trim() || resolvedFolderName;
+      if (!discoveredArtworkUrl) {
+        const itunesArt = await lookupShowArtworkUrlFromItunes(
+          feedTitle || resolvedFolderName
+        );
+        if (itunesArt) {
+          discoveredArtworkUrl = itunesArt;
+        }
+      }
       const feedAuthor =
         String(author || '').trim() || 'PodCut Studio Drive Feed';
       const feedDescription =
